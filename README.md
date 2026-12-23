@@ -1,3 +1,5 @@
+**[Flex SSH for Windows](docs/ssh.md)** · This branch imports Rex hosts and adds OpenSSH and local named pipe connections. See the linked guide for setup and tests. The original Flex documentation follows.
+
 # flex
 
 [github.com/maosuyun2009/flex](https://github.com/maosuyun2009/flex) ·

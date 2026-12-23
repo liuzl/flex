@@ -17,6 +17,10 @@ pub(crate) type Ws = WebSocketStream<MaybeTlsStream<Box<dyn Io>>>;
 pub enum Endpoint {
     /// A local server's Unix socket.
     Unix(PathBuf),
+    /// A Unix socket reached via the system OpenSSH client.
+    Ssh(String),
+    /// Local Windows Rex named pipe.
+    LocalPipe,
     /// `http://host:port`, `https://name.tailnet.ts.net`, or the ws/wss forms.
     Url(Url),
 }
@@ -28,6 +32,14 @@ impl Endpoint {
         if s.is_empty() {
             return Err(ClientError::BadEndpoint("empty".into()));
         }
+        if let Some(alias) = s.strip_prefix("ssh://") {
+            return if crate::rex_transport::valid_alias(alias) {
+                Ok(Self::Ssh(alias.to_owned()))
+            } else {
+                Err(ClientError::BadEndpoint("Use ssh:// followed by an OpenSSH alias".into()))
+            };
+        }
+        if s == "rex-local://" { return Ok(Self::LocalPipe); }
         if let Some(path) = s.strip_prefix("unix://") {
             let decoded = percent_decode(path);
             return Ok(Self::Unix(PathBuf::from(decoded)));
@@ -68,17 +80,26 @@ impl Endpoint {
 
     pub fn display(&self) -> String {
         match self {
+            Self::Ssh(host) => format!("ssh://{host}"),
+            Self::LocalPipe => "rex-local://".into(),
             Self::Unix(p) => p.display().to_string(),
             Self::Url(u) => u.as_str().trim_end_matches('/').to_owned(),
         }
     }
 
     pub fn is_local(&self) -> bool {
-        matches!(self, Self::Unix(_))
+        matches!(self, Self::Unix(_) | Self::LocalPipe)
     }
 
     pub(crate) async fn websocket(&self, path: &str, subprotocol: &str) -> Result<Ws, ClientError> {
         let (url, io): (String, Box<dyn Io>) = match self {
+            Self::Ssh(host) => (format!("ws://localhost{path}"), crate::rex_transport::ssh(host).await?),
+            Self::LocalPipe => {
+                #[cfg(windows)]
+                { (format!("ws://localhost{path}"), crate::rex_transport::local().await?) }
+                #[cfg(not(windows))]
+                return Err(ClientError::BadEndpoint("Rex pipes require Windows".into()));
+            }
             Self::Unix(p) => {
                 #[cfg(unix)]
                 {
@@ -157,7 +178,7 @@ mod tests {
     fn parses_human_input() {
         let u = |s| match Endpoint::parse(s).unwrap() {
             Endpoint::Url(u) => u.to_string(),
-            Endpoint::Unix(p) => p.display().to_string(),
+            other => other.display(),
         };
         assert_eq!(u("100.64.0.2:7878"), "http://100.64.0.2:7878/");
         assert_eq!(u("nixos-server"), "http://nixos-server:7878/");

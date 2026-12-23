@@ -285,7 +285,8 @@ impl ServerEntry {
         let host = Endpoint::parse(&p.address)
             .ok()
             .map(|e| match e {
-                Endpoint::Unix(_) => "This computer".to_owned(),
+                Endpoint::Unix(_) | Endpoint::LocalPipe => "This computer".to_owned(),
+                Endpoint::Ssh(host) => host,
                 Endpoint::Url(u) => u.host_str().unwrap_or("server").to_owned(),
             })
             .unwrap_or_else(|| p.address.clone());

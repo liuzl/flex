@@ -5646,7 +5646,7 @@ impl Workspace {
                 .on_click(cx.listener(move |this, _, window, cx| {
                     match (action, &target) {
                         (EmptyAction::AddServer, _) => {
-                            this.open_prompt(Ask::AddServer, "Add server — name and address", window)
+                            this.open_prompt(Ask::AddServer, "Add server — ssh://alias or host:port", window)
                         }
                         (EmptyAction::Retry, Some((id, _))) => {
                             this.engine.reconnect(id);
@@ -7858,7 +7858,7 @@ fn empty_state(server: Option<(&Connectivity, &str)>) -> EmptyState {
     let Some((connectivity, name)) = server else {
         return EmptyState {
             title: "No servers yet".into(),
-            detail: "Add a Rex server by address, e.g. my-box:7297.".into(),
+            detail: "Add a Rex server, e.g. ssh://my-box or rex-local://.".into(),
             action: Some(EmptyAction::AddServer),
         };
     };

@@ -15,6 +15,7 @@ mod icons;
 mod keymap;
 mod paint;
 mod settings;
+mod rex_hosts;
 mod shortcuts;
 mod terminal;
 mod text_field;
@@ -55,6 +56,11 @@ fn main() {
         ));
 
         match &address {
+            Some(arg) if arg == "--import-rex" => {
+                if let Err(err) = rex_hosts::import(&engine) {
+                    eprintln!("flex: {err}");
+                }
+            }
             Some(address) => {
                 // Addresses are saved between runs; adding one again would leave
                 // a duplicate entry, and each duplicate is another connection.
@@ -70,6 +76,11 @@ fn main() {
                 }
             }
             None => {
+                if engine.state().servers.is_empty() {
+                    if let Err(err) = rex_hosts::import(&engine) {
+                        eprintln!("flex: {err}");
+                    }
+                }
                 engine.add_local_server_if_present();
             }
         }
@@ -120,13 +131,6 @@ fn data_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from))
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
-        .map(|d| d.join("flex"))?;
-    // The shell used to be called rexshell; keep the server list it saved.
-    let old = dir.with_file_name("rexshell").join("shrew.json");
-    let new = dir.join("shrew.json");
-    if !new.exists() && old.exists() {
-        let _ = std::fs::create_dir_all(&dir);
-        let _ = std::fs::copy(&old, &new);
-    }
+        .map(|d| d.join("FlexSSH"))?;
     Some(dir)
 }

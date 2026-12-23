@@ -4,6 +4,7 @@ mod bytes;
 mod connection;
 mod data;
 mod endpoint;
+mod rex_transport;
 mod error;
 
 pub use bytes::{download_file, upload_file, open_upload_source};

@@ -684,7 +684,8 @@ pub struct PaletteAction {
 
 fn default_name(ep: &Endpoint) -> String {
     match ep {
-        Endpoint::Unix(_) => "This computer".into(),
+        Endpoint::Unix(_) | Endpoint::LocalPipe => "This computer".into(),
+        Endpoint::Ssh(host) => host.clone(),
         Endpoint::Url(u) => {
             let h = u.host_str().unwrap_or("server");
             if h.parse::<std::net::IpAddr>().is_ok() { h.to_owned() } else { h.split('.').next().unwrap_or(h).to_owned() }
