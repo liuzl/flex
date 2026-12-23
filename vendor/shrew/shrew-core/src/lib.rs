@@ -66,6 +66,7 @@ impl Default for Config {
 struct Inner {
     servers: RwLock<Vec<Arc<ServerEntry>>>,
     store: Mutex<Store>,
+    profile_edit: Mutex<()>,
     listener: Arc<dyn Listener>,
     dirty: AtomicBool,
     dirty_notify: tokio::sync::Notify,
@@ -177,6 +178,7 @@ impl Shrew {
         let inner = Arc::new(Inner {
             servers: RwLock::new(Vec::new()),
             store: Mutex::new(store),
+            profile_edit: Mutex::new(()),
             listener,
             dirty: AtomicBool::new(false),
             dirty_notify: tokio::sync::Notify::new(),
@@ -319,6 +321,7 @@ impl Shrew {
 
     /// Save and connect to a server. Returns its id.
     pub fn add_server(&self, name: &str, address: &str) -> Result<String, CoreError> {
+        let _edit = self.inner.profile_edit.lock();
         let ep = Endpoint::parse(address).map_err(|e| CoreError::InvalidAddress(e.to_string()))?;
         let name = if name.trim().is_empty() { default_name(&ep) } else { name.trim().to_owned() };
         let p = Profile { id: uuid::Uuid::new_v4().to_string(), name, address: address.trim().to_owned() };
@@ -353,23 +356,29 @@ impl Shrew {
     }
 
     pub fn remove_server(&self, server_id: &str) {
+        if let Err(e) = self.try_remove_server(server_id) { self.save_error(e); }
+    }
+
+    pub fn try_remove_server(&self, server_id: &str) -> std::io::Result<()> {
+        let _edit = self.inner.profile_edit.lock();
+        let mut st = self.inner.store.lock();
+        let all = st.profiles().iter().filter(|p| p.id != server_id).cloned().collect();
+        st.set_profiles(all)?;
+        drop(st);
         let removed = {
-            let mut s = self.inner.servers.write();
-            let pos = s.iter().position(|e| e.id() == server_id);
-            pos.map(|i| s.remove(i))
+            let mut servers = self.inner.servers.write();
+            servers.iter().position(|e| e.id() == server_id).map(|i| servers.remove(i))
         };
         self.forget_state();
         if let Some(e) = removed {
-            let _ = e.stop.send(true);
+            e.stop.send_replace(true);
         }
-        let mut st = self.inner.store.lock();
-        let all = st.profiles().iter().filter(|p| p.id != server_id).cloned().collect();
-        if let Err(e) = st.set_profiles(all) { self.save_error(e); }
-        drop(st);
         self.inner.changed();
+        Ok(())
     }
 
     pub fn update_server(&self, server_id: &str, name: &str, address: &str) -> Result<(), CoreError> {
+        let _edit = self.inner.profile_edit.lock();
         Endpoint::parse(address).map_err(|e| CoreError::InvalidAddress(e.to_string()))?;
         let e = self.entry(server_id)?;
         let mut st = self.inner.store.lock();
@@ -400,27 +409,33 @@ impl Shrew {
     }
 
     pub fn move_server(&self, from: usize, to: usize) {
-        let order: Vec<String> = {
-            let mut s = self.inner.servers.write();
-            if from >= s.len() || to >= s.len() {
-                return;
-            }
-            let e = s.remove(from);
-            s.insert(to, e);
-            s.iter().map(|e| e.id()).collect()
-        };
-        {
-            let mut st = self.inner.store.lock();
-            let mut all = st.profiles().to_vec();
-            all.sort_by_key(|p| order.iter().position(|id| *id == p.id).unwrap_or(usize::MAX));
-            if let Err(e) = st.set_profiles(all) { self.save_error(e); }
-        }
-        // After the list lock is released: `state` takes its cache lock first.
-        self.forget_state();
-        self.inner.changed();
+        if let Err(e) = self.try_move_server(from, to) { self.save_error(e); }
     }
 
-    /// Retry now instead of waiting out the backoff.
+    pub fn try_move_server(&self, from: usize, to: usize) -> std::io::Result<()> {
+        let _edit = self.inner.profile_edit.lock();
+        let mut st = self.inner.store.lock();
+        let mut profiles = st.profiles().to_vec();
+        if from == to || from >= profiles.len() || to >= profiles.len() {
+            return Ok(());
+        }
+        let moved = profiles.remove(from);
+        profiles.insert(to, moved);
+        let mut servers = self.inner.servers.write();
+        if !servers.iter().map(|e| e.id()).eq(st.profiles().iter().map(|p| p.id.clone())) {
+            return Err(std::io::Error::other("Server list changed. Reopen Flex before reordering."));
+        }
+        st.set_profiles(profiles)?;
+        let moved = servers.remove(from);
+        servers.insert(to, moved);
+        drop(servers);
+        drop(st);
+        self.forget_state();
+        self.inner.changed();
+        Ok(())
+    }
+
+    /// Interrupt the retry delay and refresh the server view.
     pub fn reconnect(&self, server_id: &str) {
         if let Ok(e) = self.entry(server_id) {
             e.retry_attach.notify_waiters();
@@ -465,6 +480,12 @@ impl Shrew {
 
     pub fn set_setting(&self, key: &str, value: serde_json::Value) {
         if let Err(e) = self.try_set_setting(key, value) { self.save_error(e); }
+    }
+
+    pub fn set_settings(&self, changes: serde_json::Map<String, serde_json::Value>) {
+        if let Err(e) = self.inner.store.lock().set_settings(changes) {
+            self.save_error(e);
+        }
     }
 
     pub fn try_set_setting(&self, key: &str, value: serde_json::Value) -> std::io::Result<()> {
@@ -727,6 +748,36 @@ mod integration_tests {
         }));
         assert_eq!(shrew.block_on(shrew.call("saved", "client.keymap", json!({}))), Err(CoreError::NotConnected));
         assert_eq!(shrew.block_on(shrew.call("missing", "client.keymap", json!({}))), Err(CoreError::UnknownServer));
+    }
+
+    #[test]
+    fn profile_write_failure_preserves_order_connections_and_snapshot() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let shrew = Shrew::new(Config { data_dir: Some(dir.clone()), ..Default::default() }, Arc::new(Quiet));
+        let profiles: Vec<_> = ["a","b"].into_iter().map(|id| Profile {
+            id: id.into(), name: id.into(), address: "rex-local://".into()
+        }).collect();
+        shrew.inner.store.lock().set_profiles(profiles.clone()).unwrap();
+        shrew.inner.servers.write().extend(profiles.into_iter().map(ServerEntry::new));
+        let first = shrew.entry("a").unwrap();
+        let snapshot = shrew.state();
+        let lock = std::fs::OpenOptions::new().read(true).write(true).open(dir.join("shrew.lock")).unwrap();
+        lock.lock().unwrap();
+        assert!(shrew.try_move_server(0, 1).is_err());
+        assert!(shrew.try_remove_server("a").is_err());
+        assert!(Arc::ptr_eq(&snapshot, &shrew.state()));
+        assert!(Arc::ptr_eq(&first, &shrew.entry("a").unwrap()));
+        assert!(!*first.stop.borrow());
+        assert_eq!(Store::open(Some(&dir)).profiles()[0].id, "a");
+        drop(lock);
+        shrew.try_move_server(0, 1).unwrap();
+        assert_eq!(shrew.state().servers[0].id, "b");
+        assert_eq!(Store::open(Some(&dir)).profiles()[0].id, "b");
+        shrew.try_remove_server("a").unwrap();
+        assert!(*first.stop.borrow());
+        assert_eq!(shrew.state().servers.len(), 1);
+        assert_eq!(Store::open(Some(&dir)).profiles().len(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

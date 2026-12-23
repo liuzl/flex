@@ -554,23 +554,17 @@ impl TerminalSession {
                             }
                         }
                     }
-                    // A paste is a block event too, so it keeps its place behind
-                    // the keys in flight; a large one is several, in order.
-                    Input::Paste(text) => {
-                        if let Err(e) = conn.paste(&self.session_id, &self.block_id, &text).await {
-                            failure = failure.or(report(Sent::Key, &e));
+                    Input::Paste(_) | Input::Text(_) => {
+                        let paste = matches!(item, Input::Paste(_));
+                        // Writes must wait for earlier replies. Paste uses ordered block events.
+                        if !paste {
+                            failure = failure.or(self.settle_all(&mut in_flight).await);
                         }
-                    }
-                    // Rex runs `write` concurrently with everything else, so text
-                    // keeps its place only if all before it has been answered.
-                    Input::Text(text) => {
-                        failure = failure.or(self.settle_all(&mut in_flight).await);
-                        if stamp != self.stamp() {
-                            failure = Some("Connection changed. Text not sent.".into());
-                            continue;
-                        }
-                        if let Err(e) = conn.write(&self.session_id, &self.block_id, &text).await {
-                            failure = failure.or(report(Sent::Key, &e));
+                        let (Input::Paste(text) | Input::Text(text)) = item else { unreachable!() };
+                        let current = || stamp == self.stamp() && self.status() == TerminalStatus::Live
+                            && !conn.is_closed() && !*self.stop.borrow();
+                        if let Err(e) = conn.send_text_guarded(&self.session_id, &self.block_id, &text, paste, current).await {
+                            failure = report(Sent::Key, &e).or(failure);
                         }
                     }
                     Input::Control(take, control_conn) => {

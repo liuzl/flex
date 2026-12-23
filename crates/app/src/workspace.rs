@@ -312,6 +312,7 @@ pub struct Workspace {
     last_position: Option<crate::resume::Position>,
     startup: crate::resume::Startup,
     save_retry: bool,
+    created_tab: Option<(String, String, String)>,
     engine: Arc<Engine>,
     state: Arc<AppState>,
     settings: Settings,
@@ -444,6 +445,7 @@ impl Workspace {
             startup: if saved.is_some() { crate::resume::Startup::Waiting } else { crate::resume::Startup::Done },
             last_position: saved.clone(),
             save_retry: false,
+            created_tab: None,
             engine,
             file_browser,
             _file_observer: file_observer,
@@ -745,6 +747,16 @@ impl Workspace {
         .detach();
     }
 
+    fn require_selection(&mut self) {
+        self.startup = crate::resume::Startup::Choose;
+        self.session_id = None;
+        self.window_id = None;
+        self.active_block = None;
+        self.pending_focus = None;
+        self.created_tab = None;
+        self.navigation = None;
+    }
+
     fn restore_position(&mut self) {
         use crate::resume::Restore;
         if !self.startup.pending() { return; }
@@ -758,7 +770,8 @@ impl Workspace {
         }
         match p.resolve(&self.state) {
             Restore::Wait => self.startup = phase,
-            Restore::Fallback => {
+            Restore::Missing => self.require_selection(),
+            Restore::Empty => {
                 self.session_id = Some(p.session);
             }
             Restore::Ready { window, pane } => {
@@ -781,21 +794,19 @@ impl Workspace {
             server: server.clone(), session: session.clone(), window: window.clone(),
             pane: self.active_block.clone(),
         };
-        if let crate::resume::Restore::Ready { window, pane } = position.resolve(&self.state) {
-            if window == position.window && pane == position.pane {
-                match self.engine.shrew().try_set_setting(crate::resume::KEY, position.value()) {
-                    Ok(()) => self.last_position = Some(position),
-                    Err(error) => {
-                        self.save_retry = true;
-                        self.rpc_error("Workspace not saved. Retrying", error, cx);
-                        cx.spawn(async move |this, cx| {
-                            cx.background_executor().timer(std::time::Duration::from_secs(10)).await;
-                            this.update(cx, |me, cx| {
-                                me.save_retry = false;
-                                me.remember_position(cx);
-                            }).ok();
-                        }).detach();
-                    }
+        if position.is_live(&self.state) {
+            match self.engine.shrew().try_set_setting(crate::resume::KEY, position.value()) {
+                Ok(()) => self.last_position = Some(position),
+                Err(error) => {
+                    self.save_retry = true;
+                    self.rpc_error("Workspace not saved. Retrying", error, cx);
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(std::time::Duration::from_secs(10)).await;
+                        this.update(cx, |me, cx| {
+                            me.save_retry = false;
+                            me.remember_position(cx);
+                        }).ok();
+                    }).detach();
                 }
             }
         }
@@ -820,57 +831,64 @@ impl Workspace {
             }
         }
 
-        if self
-            .state
-            .server(self.server_id.as_deref().unwrap_or_default())
-            .is_none()
-        {
-            self.server_id = self.state.servers.first().map(|s| s.id.clone());
-        }
+        use crate::resume::Startup;
         self.restore_position();
-        // A saved session ID is only a hint until its server has attached.
-        // Do not issue RPCs against it or mark setup as complete while offline.
         if self.startup.pending() {
             cx.notify();
             return;
         }
+        if self.server_id.as_deref().is_some_and(|id| self.state.server(id).is_none()) {
+            self.server_id = None;
+            self.require_selection();
+        }
+        if self.server_id.is_none() && self.startup != Startup::Choose {
+            self.server_id = self.state.servers.first().map(|s| s.id.clone());
+        }
         let sessions = self.sessions();
-        if !sessions
-            .iter()
-            .any(|s| Some(&s.id) == self.session_id.as_ref())
+        match self.session_id.as_deref() {
+            Some(id) if sessions.iter().any(|s| s.id == id) => self.startup = Startup::Done,
+            // New-session RPCs can complete before their first session event.
+            Some(id) if self.server_id.as_deref().and_then(|server| previous.server(server))
+                .is_some_and(|server| server.sessions.iter().any(|s| s.id == id)) => self.require_selection(),
+            Some(_) => {},
+            None if self.startup != Startup::Choose => {
+                self.session_id = sessions.first().map(|s| s.id.clone());
+            }
+            None => {}
+        }
+        // A removed or hidden keyboard target requires an explicit destination.
+        // Never let a fallback pane receive the rest of a command.
+        if let (Some(server), Some(session), Some(tab), Some(pane)) =
+            (&self.server_id, &self.session_id, &self.window_id, &self.active_block)
         {
-            self.session_id = sessions.first().map(|s| s.id.clone());
+            let visible = |state: &AppState| state.server(server)
+                .and_then(|s| s.sessions.iter().find(|s| &s.id == session))
+                .is_some_and(|s| keyboard_target_visible(&s.windows, tab, pane));
+            if self.navigation.is_none() && self.pending_tool.is_none()
+                && visible(&previous) && !visible(&self.state) {
+                self.require_selection();
+            }
         }
         let windows = self.windows();
-        if !windows
-            .iter()
-            .any(|w| Some(&w.id) == self.window_id.as_ref())
-        {
-            self.window_id = windows.first().map(|w| w.id.clone());
+        if let Some((server, session, tab)) = self.created_tab.take() {
+            if Some(&server) == self.server_id.as_ref() && Some(&session) == self.session_id.as_ref() {
+                if windows.iter().any(|w| w.id == tab) {
+                    self.window_id = Some(tab);
+                    self.active_block = None;
+                    self.pending_focus = None;
+                } else {
+                    self.created_tab = Some((server, session, tab));
+                }
+            }
         }
-        // The server decides which tab is active — a new one from Ctrl-Shift-T,
-        // or a switch made in another client — and the shell has to agree, or
-        // its tab strip and its panes point at different windows.
-        if let Some(active) = self
-            .sessions()
-            .into_iter()
-            .find(|s| Some(&s.id) == self.session_id.as_ref())
-            .and_then(|s| s.active_window_id)
-        {
-            if self
-                .navigation
-                .as_ref()
-                .is_some_and(|(server, session, target)| {
-                    self.server_id.as_ref() != Some(server)
-                        || self.session_id.as_ref() != Some(session)
-                        || self.window_id.as_ref() != Some(target)
-                })
-            {
-                self.navigation = None;
-            }
-            if self.navigation.is_none() && windows.iter().any(|w| w.id == active) {
-                self.window_id = Some(active);
-            }
+        let remote = sessions.iter().find(|s| Some(&s.id) == self.session_id.as_ref())
+            .and_then(|s| s.active_window_id.as_deref());
+        self.window_id = local_window(&windows, self.window_id.as_deref(), remote);
+        if self.navigation.as_ref().is_some_and(|(server, session, target)| {
+            self.server_id.as_ref() != Some(server) || self.session_id.as_ref() != Some(session)
+                || self.window_id.as_ref() != Some(target)
+        }) {
+            self.navigation = None;
         }
         if self.hosts.get(self.server_id.as_deref()).is_none() && self.session_id.is_some() {
             self.refresh_hosts(cx);
@@ -915,18 +933,8 @@ impl Workspace {
             .iter()
             .find(|w| Some(&w.id) == self.window_id.as_ref())
             .and_then(|w| w.focused_block_id.as_deref());
-        // A fresh view after reconnect can report another client's focus.
-        // Respect it without sending a reciprocal focus RPC.
-        let old_focus = self.server_id.as_deref().and_then(|id| previous.server(id))
-            .and_then(|server| server.sessions.iter().find(|s| Some(&s.id) == self.session_id.as_ref()))
-            .and_then(|session| session.windows.iter().find(|w| Some(&w.id) == self.window_id.as_ref()))
-            .and_then(|window| window.focused_block_id.as_deref());
-        let preferred = if self.navigation.is_none() && old_focus.is_some() && focused.is_some() && focused != old_focus {
-            focused
-        } else {
-            self.active_block.as_deref()
-        };
-        let active = visible_focus(&blocks, preferred, focused);
+        // A remote focus notification cannot redirect an existing local keyboard target.
+        let active = visible_focus(&blocks, self.active_block.as_deref(), focused);
         if !tool_waiting && !self.arriving(&blocks) && self.active_block != active {
             self.active_block = active.clone();
             self.pending_focus = active;
@@ -1125,20 +1133,13 @@ impl Workspace {
     }
 
     /// Make other clients follow this shell's tab choice.
-    fn focus_window(&self, window_id: &str, cx: &mut Context<Self>) {
+    fn focus_window(&mut self, window_id: &str, cx: &mut Context<Self>) {
         let (Some(server_id), Some(session_id)) = (self.server_id.clone(), self.session_id.clone())
         else {
             return;
         };
-        let engine = self.engine.clone();
-        let window_id = window_id.to_owned();
-        cx.spawn(async move |_, _| {
-            let _ = engine
-                .shrew()
-                .focus_window(&server_id, &session_id, &window_id)
-                .await;
-        })
-        .detach();
+        self.created_tab = None;
+        self.navigate(server_id, session_id, window_id.to_owned(), None, cx);
     }
 
     /// Leave the Settings page and hand the keyboard back to the pane that had
@@ -1907,13 +1908,14 @@ impl Workspace {
                 return;
             }
             Ask::DeleteServer(id, _) => {
-                self.engine.shrew().remove_server(id);
+                if let Err(error) = self.engine.shrew().try_remove_server(id) {
+                    self.rpc_error("Remove server", error, cx);
+                    return;
+                }
                 self.state = self.engine.state();
                 if self.server_id.as_deref() == Some(id.as_str()) {
-                    self.server_id = self.state.servers.first().map(|s| s.id.clone());
-                    self.session_id = None;
-                    self.window_id = None;
-                    self.active_block = None;
+                    self.server_id = None;
+                    self.require_selection();
                 }
                 self.reload(cx);
                 return;
@@ -3347,16 +3349,26 @@ impl Workspace {
             return;
         };
         let engine = self.engine.clone();
+        let origin = self.window_id.clone();
         cx.spawn(async move |this, cx| {
-            if let Err(e) = engine
-                .shrew()
-                .new_window(&server_id, &session_id, None)
-                .await
-            {
-                this.update(cx, |me, cx| me.rpc_error("New tab", e, cx)).ok();
-            }
-        })
-        .detach();
+            let result = engine.call_server(&server_id, "session.new_window", json!({
+                "session_id": session_id, "focus": true,
+                "layout": {"block": {"flavor": "com.superlogical.terminal.shell"}}
+            })).await;
+            this.update(cx, |me, cx| {
+                if me.server_id.as_ref() != Some(&server_id) || me.session_id.as_ref() != Some(&session_id)
+                    || me.window_id != origin { return; }
+                match result {
+                    Ok(reply) => {
+                        if let Some(id) = reply["window_id"].as_str() {
+                            me.created_tab = Some((server_id, session_id, id.to_owned()));
+                            me.reload(cx);
+                        }
+                    }
+                    Err(e) => me.rpc_error("New tab", e, cx),
+                }
+            }).ok();
+        }).detach();
     }
 
     /// Float the focused pane over the tiled ones, or tile it again.
@@ -4666,7 +4678,9 @@ impl Workspace {
                         MouseButton::Left,
                         cx.listener(move |this, _, window, cx| {
                             if this.startup.pending() || this.server_id.as_ref() != Some(&id) {
-                                this.startup = crate::resume::Startup::Done;
+                                if this.startup != crate::resume::Startup::Choose {
+                                    this.startup = crate::resume::Startup::Done;
+                                }
                                 this.server_id = Some(id.clone());
                                 this.session_id = None;
                                 this.window_id = None;
@@ -5103,8 +5117,6 @@ impl Workspace {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, window, cx| {
-                            this.window_id = Some(id.clone());
-                            this.active_block = None;
                             this.focus_window(&id, cx);
                             this.close_settings(window, cx);
                         }),
@@ -5150,6 +5162,10 @@ impl Workspace {
 
     fn panes(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(session_id) = self.session_id.clone() else {
+            if self.startup == crate::resume::Startup::Choose && !self.input_overlay_open()
+                && !self.files_have_focus(window, cx) {
+                window.focus(&self.focus);
+            }
             return self.empty_area(cx);
         };
         let Some(server_id) = self.server_id.clone() else {
@@ -5727,7 +5743,16 @@ impl Workspace {
             .server_id
             .as_ref()
             .and_then(|id| self.state.server(id));
-        let empty = if self.startup.pending() {
+        let empty = if self.startup == crate::resume::Startup::Choose {
+            EmptyState {
+                title: "Previous terminal unavailable".into(),
+                detail: "Select a session in the sidebar to continue. No terminal is selected.".into(),
+                action: if self.state.servers.is_empty() { Some(EmptyAction::AddServer) }
+                    else if server.is_some_and(|s| s.connectivity == Connectivity::Online && s.sessions.is_empty()) {
+                        Some(EmptyAction::NewSession)
+                    } else { None },
+            }
+        } else if self.startup.pending() {
             let timed_out = self.startup == crate::resume::Startup::Background;
             let name = server.map_or("server", |s| s.name.as_str());
             EmptyState {
@@ -6894,7 +6919,7 @@ impl Render for Workspace {
         let body = if self.show_settings {
             self.settings_page(cx)
         } else {
-            let sidebar = if self.settings.sidebar || self.startup == crate::resume::Startup::Background {
+            let sidebar = if self.settings.sidebar || matches!(self.startup, crate::resume::Startup::Background | crate::resume::Startup::Choose) {
                 Some(self.sidebar(cx))
             } else {
                 None
@@ -7893,6 +7918,32 @@ mod focus_regression_tests {
     }
 
     #[test]
+    fn losing_the_input_pane_is_distinct_from_an_external_focus_change() {
+        let mut windows = [WindowState {
+            id: "tab".into(),
+            focused_block_id: Some("right".into()),
+            blocks: vec![block("left", false, false, ""), block("right", false, false, "")],
+            ..Default::default()
+        }];
+        assert!(keyboard_target_visible(&windows, "tab", "left"));
+        windows[0].zoomed_block_id = Some("right".into());
+        assert!(!keyboard_target_visible(&windows, "tab", "left"));
+        windows[0].zoomed_block_id = None;
+        windows[0].blocks.remove(0);
+        assert!(!keyboard_target_visible(&windows, "tab", "left"));
+        assert!(!keyboard_target_visible(&[], "tab", "right"));
+    }
+
+    #[test]
+    fn another_client_cannot_redirect_local_typing() {
+        let windows = ["a", "b"].map(|id| super::WindowState { id: id.into(), ..Default::default() });
+        assert_eq!(super::local_window(&windows, Some("a"), Some("b")).as_deref(), Some("a"));
+        assert_eq!(super::local_window(&windows, None, Some("b")).as_deref(), Some("b"));
+        let panes = [block("left",false,false,""), block("right",false,false,"")];
+        assert_eq!(super::visible_focus(&panes, Some("left"), Some("right")).as_deref(),Some("left"));
+    }
+
+    #[test]
     fn window_jump_prefers_its_focused_pane_over_the_first_pane() {
         let blocks = vec![
             block("first", false, false, ""),
@@ -7934,6 +7985,20 @@ mod focus_regression_tests {
             Some("unknown".into())
         );
     }
+}
+
+fn keyboard_target_visible(windows: &[WindowState], tab: &str, pane: &str) -> bool {
+    windows.iter().find(|w| w.id == tab).is_some_and(|w| {
+        w.blocks.iter().any(|b| b.id == pane && b.is_terminal()
+            && pane_visible(b, w.zoomed_block_id.as_deref()))
+    })
+}
+
+/// Only adopt Rex's active tab when entering the session without a local selection.
+fn local_window(windows: &[WindowState], local: Option<&str>, remote: Option<&str>) -> Option<String> {
+    local.into_iter().chain(remote)
+        .find_map(|id| windows.iter().find(|w| w.id == id))
+        .or_else(|| windows.first()).map(|w| w.id.clone())
 }
 
 fn visible_focus(

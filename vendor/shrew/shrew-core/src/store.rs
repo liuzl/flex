@@ -60,11 +60,22 @@ impl Store {
     }
 
     pub fn set_setting(&mut self, key: &str, value: serde_json::Value) -> io::Result<()> {
+        self.set_settings([(key.to_owned(), value)].into_iter().collect())
+    }
+
+    pub fn set_settings(
+        &mut self,
+        changes: serde_json::Map<String, serde_json::Value>,
+    ) -> io::Result<()> {
+        if changes.is_empty() {
+            return Ok(());
+        }
         self.update(|disk| {
-            disk.settings.insert(key.to_owned(), value.clone());
+            disk.settings.extend(changes.clone());
             Ok(())
         })?;
-        self.file.settings.insert(key.to_owned(), value);
+        // Keep this instance's baseline for fields it did not edit.
+        self.file.settings.extend(changes);
         Ok(())
     }
 

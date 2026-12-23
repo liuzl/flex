@@ -178,7 +178,10 @@ async fn run(
             Outcome::Dropped => {
                 let _ = tx.send(DataEvent::Reconnecting);
             }
-            Outcome::Fresh => session = None,
+            Outcome::Fresh => {
+                session = None;
+                let _ = tx.send(DataEvent::Reconnecting);
+            }
         }
         drop(ws);
         if connected_at.elapsed() >= Duration::from_secs(5) {

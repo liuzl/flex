@@ -16,6 +16,7 @@ pub struct Position {
 pub enum Startup {
     Waiting,
     Background,
+    Choose,
     Done,
 }
 
@@ -29,13 +30,14 @@ impl Startup {
     }
 
     pub fn pending(&self) -> bool {
-        *self != Self::Done
+        matches!(self, Self::Waiting | Self::Background)
     }
 }
 
 pub enum Restore {
     Wait,
-    Fallback,
+    Missing,
+    Empty,
     Ready {
         window: String,
         pane: Option<String>,
@@ -57,20 +59,36 @@ impl Position {
         json!({"server":self.server,"session":self.session,"window":self.window,"pane":self.pane})
     }
 
+    pub fn is_live(&self, state: &AppState) -> bool {
+        state
+            .server(&self.server)
+            .filter(|server| server.connectivity == Connectivity::Online)
+            .and_then(|server| server.sessions.iter().find(|s| s.id == self.session))
+            .and_then(|session| session.windows.iter().find(|w| w.id == self.window))
+            .is_some_and(|window| {
+                self.pane.as_ref().is_none_or(|id| {
+                    window
+                        .blocks
+                        .iter()
+                        .any(|b| &b.id == id && b.layer_state != "minimized" && b.exited.is_none())
+                })
+            })
+    }
+
     pub fn resolve(&self, state: &AppState) -> Restore {
         let Some(server) = state.server(&self.server) else {
-            return Restore::Fallback;
+            return Restore::Missing;
         };
         if server.connectivity != Connectivity::Online {
             return Restore::Wait;
         }
         let Some(session) = server.sessions.iter().find(|s| s.id == self.session) else {
-            return Restore::Fallback;
+            return Restore::Missing;
         };
         // The bootstrap lists sessions before their asynchronous view replies.
         if session.windows.is_empty() {
             return if session.view_loaded {
-                Restore::Fallback
+                Restore::Empty
             } else {
                 Restore::Wait
             };
@@ -144,7 +162,7 @@ mod tests {
         });
         assert!(matches!(p.resolve(&state), Restore::Wait));
         state.servers[1].sessions[0].view_loaded = true;
-        assert!(matches!(p.resolve(&state), Restore::Fallback));
+        assert!(matches!(p.resolve(&state), Restore::Empty));
         state.servers[1].sessions[0].windows = vec![
             WindowState {
                 id: "one".into(),
@@ -177,12 +195,32 @@ mod tests {
         state.servers[1].sessions[0].windows.pop();
         assert!(matches!(p.resolve(&state), Restore::Ready {window,..} if window=="one"));
         state.servers[1].sessions.clear();
-        assert!(matches!(p.resolve(&state), Restore::Fallback));
+        assert!(matches!(p.resolve(&state), Restore::Missing));
     }
+    #[test]
+    fn missing_targets_never_restore_an_unrelated_session() {
+        let p = Position::read(json!({"server":"wanted","session":"gone","window":"w"})).unwrap();
+        let mut state = AppState {
+            servers: vec![ServerState {
+                id: "other".into(),
+                connectivity: Connectivity::Online,
+                sessions: vec![SessionState {
+                    id: "other-session".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        };
+        assert!(matches!(p.resolve(&state), Restore::Missing));
+        state.servers[0].id = "wanted".into();
+        assert!(matches!(p.resolve(&state), Restore::Missing));
+        assert!(!Startup::Choose.pending());
+    }
+
     #[test]
     fn stale_or_malformed_profile() {
         assert!(Position::read(json!({"server":"a"})).is_none());
         let p = Position::read(json!({"server":"gone","session":"s","window":"w"})).unwrap();
-        assert!(matches!(p.resolve(&AppState::default()), Restore::Fallback));
+        assert!(matches!(p.resolve(&AppState::default()), Restore::Missing));
     }
 }

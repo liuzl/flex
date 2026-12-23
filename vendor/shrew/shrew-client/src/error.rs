@@ -15,6 +15,8 @@ pub enum ClientError {
     Timeout,
     #[error("connection closed")]
     Closed,
+    #[error("Input interrupted. Some text reached the terminal. Check it before resending.")]
+    PartialInput,
     #[error("cancelled")]
     Cancelled,
     #[error(transparent)]

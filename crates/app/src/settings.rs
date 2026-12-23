@@ -114,25 +114,71 @@ impl Settings {
     }
 
     pub fn save(&self, engine: &Engine) {
-        let store = engine.shrew();
-        store.set_setting("flex.font_size", json!(self.font_size));
-        store.set_setting("flex.sidebar", json!(self.sidebar));
-        store.set_setting("flex.acrylic", json!(self.acrylic));
-        store.set_setting(
-            "flex.allow_remote_actions",
-            json!(self.allow_remote_actions),
+        // Compare against the last successful local save, including defaults
+        // and migrated keys. Never write a stale copy of an untouched permission.
+        let before = Self::load(engine);
+        let mut changes = serde_json::Map::new();
+        macro_rules! changed {
+            ($($field:ident),* $(,)?) => {
+                $(if self.$field != before.$field {
+                    changes.insert(concat!("flex.", stringify!($field)).into(), json!(self.$field));
+                })*
+            };
+        }
+        changed!(
+            font_size,
+            sidebar,
+            acrylic,
+            allow_remote_actions,
+            remote_clipboard,
+            files_open,
+            files_width,
+            background,
+            background_opacity,
+            scrollback_lines
         );
-        store.set_setting("flex.remote_clipboard", json!(self.remote_clipboard));
-        store.set_setting("flex.files_open", json!(self.files_open));
-        store.set_setting("flex.files_width", json!(self.files_width));
-        store.set_setting(
-            "flex.background",
-            match &self.background {
-                Some(path) => json!(path),
-                None => json!(null),
-            },
-        );
-        store.set_setting("flex.background_opacity", json!(self.background_opacity));
-        store.set_setting("flex.scrollback_lines", json!(self.scrollback_lines));
+        engine.shrew().set_settings(changes);
+    }
+}
+
+#[cfg(test)]
+mod persistence_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn stale_window_changing_font_cannot_undo_revoked_permissions() {
+        let dir = std::env::temp_dir().join(format!(
+            "flex-settings-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let open = || {
+            Engine::new(
+                Some(dir.clone()),
+                "settings-test",
+                Arc::new(|| {}),
+                Arc::new(|_| {}),
+            )
+        };
+        let a = open();
+        a.shrew()
+            .set_setting("flex.allow_remote_actions", json!(true));
+        let b = open();
+        let mut first = Settings::load(&a);
+        let mut second = Settings::load(&b);
+        assert!(second.allow_remote_actions && second.remote_clipboard);
+        first.allow_remote_actions = false;
+        first.remote_clipboard = false;
+        first.save(&a);
+        second.font_size = 19.0;
+        second.save(&b);
+        let saved = Settings::load(&open());
+        assert!(!saved.allow_remote_actions && !saved.remote_clipboard);
+        assert_eq!(saved.font_size, 19.0);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -67,15 +67,37 @@ try {
         $lock.Dispose()
     }
     Wait-TestPosition $second $pane
-    Stop-TestFlex
+
+    # Simulate another client moving focus while the local window stays open.
+    $other = rex block ls -s $id -w $second -q --short=false | Where-Object { $_ -ne $pane } | Select-Object -First 1
+    if (!$other) { throw 'Missing sibling pane' }
+    rex block focus -s $id -w $second $other | Out-Null
+    Start-Sleep -Seconds 2
+    if ((rex window ls -s $id --json | ConvertFrom-Json).windows[1].focused_block_id -ne $other) {
+        throw 'Remote pane switch failed'
+    }
+    if ((Read-TestPosition).pane -ne $pane) { throw 'Remote focus redirected the local pane' }
+    rex block focus -s $id -w $second $pane | Out-Null
     rex window focus -s $id $first | Out-Null
+    Start-Sleep -Seconds 2
+    if ((Read-TestPosition).window -ne $second) { throw 'Remote focus redirected the local tab' }
+    Stop-TestFlex
     $proc = Start-TestFlex
     Wait-TestPosition $first $view.windows[0].focused_block_id
     $after = rex window ls -s $id --json | ConvertFrom-Json
     if ($after.active_window_id -ne $first -or $after.windows[1].focused_block_id -ne $pane -or $after.windows.Count -ne 2) {
         throw 'Startup changed the remote focus or layout'
     }
-    'Recovered after offline startup and profile contention, then followed the remote tab on restart.'
+    Stop-TestFlex
+    $config = Get-Content $file -Raw | ConvertFrom-Json
+    $config.settings.'flex.last_workspace'.session = 'session:missing'
+    $config | ConvertTo-Json -Depth 8 | Set-Content $file
+    $proc = Start-TestFlex
+    Start-Sleep -Seconds 5
+    if ($proc.HasExited -or (Read-TestPosition).session -ne 'session:missing') {
+        throw 'Missing session silently replaced'
+    }
+    'Recovered profile, retained local focus, followed Rex on restart, and refused a stale session.'
 } finally {
     Stop-TestFlex
     rex --autostart=false session kill $id

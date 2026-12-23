@@ -409,23 +409,29 @@ impl Connection {
     /// in order, one piece at a time: Rex runs a connection's requests
     /// concurrently, so the next piece waits for the previous reply.
     pub async fn write(&self, session_id: &str, block_id: &str, text: &str) -> Result<(), ClientError> {
-        for piece in split_for_messages(text, self.text_budget()) {
-            self.terminal(session_id, block_id, "write", json!({"data": piece})).await?;
-        }
-        Ok(())
+        self.send_text_guarded(session_id, block_id, text, false, || true).await
     }
 
-    /// Paste (respects bracketed paste mode). A paste larger than one message
-    /// arrives as consecutive pastes, in order.
     pub async fn paste(&self, session_id: &str, block_id: &str, text: &str) -> Result<(), ClientError> {
-        for piece in split_for_messages(text, self.text_budget()) {
-            self.call(
-                "block.event",
-                json!({"session_id": session_id, "block_id": block_id, "event": {"type": "paste", "payload": {"text": piece}}}),
-            )
-            .await?;
-        }
-        Ok(())
+        self.send_text_guarded(session_id, block_id, text, true, || true).await
+    }
+
+    /// Check the caller's terminal generation between acknowledged RPCs.
+    pub async fn send_text_guarded(
+        &self, session_id: &str, block_id: &str, text: &str, paste: bool,
+        current: impl Fn() -> bool,
+    ) -> Result<(), ClientError> {
+        send_pieces(text, self.text_budget(), current, |piece| async move {
+            if paste {
+                self.call("block.event", json!({
+                    "session_id":session_id, "block_id":block_id,
+                    "event":{"type":"paste","payload":{"text":piece}}
+                })).await?;
+            } else {
+                self.terminal(session_id, block_id, "write", json!({"data":piece})).await?;
+            }
+            Ok(())
+        }).await
     }
 
     /// How much escaped text one request can carry, leaving room for its envelope.
@@ -509,6 +515,23 @@ fn json_escaped_len(c: char) -> usize {
         c if (c as u32) < 0x20 => 6,
         c => c.len_utf8(),
     }
+}
+
+async fn send_pieces<'a, F>(
+    text: &'a str, budget: usize, current: impl Fn() -> bool, mut send: impl FnMut(&'a str) -> F,
+) -> Result<(), ClientError>
+where
+    F: std::future::Future<Output = Result<(), ClientError>>,
+{
+    for (index, piece) in split_for_messages(text, budget).into_iter().enumerate() {
+        if !current() {
+            return Err(if index == 0 { ClientError::Cancelled } else { ClientError::PartialInput });
+        }
+        if let Err(error) = send(piece).await {
+            return Err(if index == 0 { error } else { ClientError::PartialInput });
+        }
+    }
+    Ok(())
 }
 
 /// Split `text` at character boundaries so each piece, JSON-escaped, fits in
@@ -690,6 +713,19 @@ mod split_tests {
     fn small_text_is_one_piece_and_empty_text_none() {
         assert_eq!(split_for_messages("ls -la\r", 1024), vec!["ls -la\r"]);
         assert!(split_for_messages("", 1024).is_empty());
+    }
+
+    #[tokio::test]
+    async fn stream_change_stops_unsent_pieces() {
+        let live = std::cell::Cell::new(true);
+        let mut sent = String::new();
+        let result = super::send_pieces("first-second-third", 6, || live.get(), |piece| {
+            sent.push_str(piece);
+            live.set(false);
+            std::future::ready(Ok(()))
+        }).await;
+        assert!(matches!(result, Err(super::ClientError::PartialInput)));
+        assert_eq!(sent, "first-");
     }
 
     #[test]

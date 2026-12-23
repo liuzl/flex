@@ -14,11 +14,13 @@ This fork connects the native Flex workspace to existing Rex servers over OpenSS
 
 Flex records the selected server, session, tab and pane IDs in `settings.flex.last_workspace` in shrew.json. Startup follows the active Rex tab, zoom and focused pane. Saved IDs are fallbacks. Opening Flex does not switch another device's tab or force ownership of its pane. Clicking a terminal can still take control. Tabs and split geometry come from live Rex state. Closing a tab or killing a process is permanent.
 
+While Flex is open, another client's tab or pane switch leaves the local keyboard target in place. If the previous server or session disappears, or the active terminal is removed or hidden by a layout change, choose a session in the sidebar before typing again. An explicit local tab or pane click can still change Rex focus.
+
 After 10 seconds without a layout, the sidebar and a manual retry action appear. Flex keeps trying in the background. Selecting another session cancels the pending restore. A loaded session without windows offers a new tab. Automatic reconnect and session attachment back off between attempts. Each terminal tries to resume from its byte offset, then requests a fresh snapshot after rejection or three failed resume attempts.
 
-Flex discards unsent terminal input when either connection changes. Wait for live output before typing. A command already sent before a disconnect might have run. Check the remote result before resending it.
+Flex discards unsent terminal input when either connection changes. Large pastes and text writes check both connections before every fragment. If interrupted, earlier fragments may already be in the shell. Wait for live output before typing. A command already sent before a disconnect might have run. Check the remote result before resending it.
 
-Configuration writes use a sidecar lock and a unique temporary file. Workspace save failures trigger a notification and another attempt after 10 seconds. Two running instances can save different settings independently. The last successful save of the same setting wins. Reopen Flex if another instance has edited the server list.
+Configuration writes use a sidecar lock and a unique temporary file. Workspace save failures trigger a notification and another attempt after 10 seconds. Each window saves only the fields it changed in one atomic update. Other running windows retain their own in-memory permissions until reopened. A failed server deletion or reorder keeps the live list and connections intact. The last successful save of the same setting wins. Reopen Flex if another instance has edited the server list.
 
 ## Transport
 
@@ -42,4 +44,4 @@ For a read-only check set `FLEX_IPC_ENDPOINT=ssh://studio` and optionally `FLEX_
 
 For an isolated interactive check run `./tests/rex_ssh.ps1 -RexHost studio`. This creates a disposable Rex session, checks its marker, writes a line, closes and reopens the terminal, verifies its restored output and removes only that test session. On Windows the SSH test stops its own two ssh.exe children and attempts a marker during disconnection. It verifies the marker was rejected and only the post-reconnect line reached the shell. The tests require pwsh. The remote test uses a POSIX shell. Run tests for multiple hosts sequentially because the test environment is process-wide.
 
-Run `./tests/rex_restore.ps1` in PowerShell 7.4+ with local Rex running. It starts an isolated Flex profile, temporarily omits the Rex CLI from the child process search path, holds the profile lock, and verifies recovery and remote focus after restart. Only the disposable test session is changed.
+Run `./tests/rex_restore.ps1` in PowerShell 7.4+ with local Rex running. It starts an isolated Flex profile, temporarily omits the Rex CLI from the child process search path, holds the profile lock, and checks recovery, stable local focus during remote changes, startup focus, and missing-session handling. Only the disposable test session is changed.
