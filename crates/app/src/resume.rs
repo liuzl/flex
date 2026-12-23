@@ -12,10 +12,34 @@ pub struct Position {
     pub pane: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Startup {
+    Waiting,
+    Background,
+    Done,
+}
+
+impl Startup {
+    pub fn timeout(&mut self) -> bool {
+        if *self != Self::Waiting {
+            return false;
+        }
+        *self = Self::Background;
+        true
+    }
+
+    pub fn pending(&self) -> bool {
+        *self != Self::Done
+    }
+}
+
 pub enum Restore {
     Wait,
     Fallback,
-    Ready(Option<String>, bool),
+    Ready {
+        window: String,
+        pane: Option<String>,
+    },
 }
 
 impl Position {
@@ -45,24 +69,40 @@ impl Position {
         };
         // The bootstrap lists sessions before their asynchronous view replies.
         if session.windows.is_empty() {
-            return Restore::Wait;
+            return if session.view_loaded {
+                Restore::Fallback
+            } else {
+                Restore::Wait
+            };
         }
-        let Some(window) = session.windows.iter().find(|w| w.id == self.window) else {
-            return Restore::Fallback;
-        };
-        let pane = self.pane.clone().filter(|id| {
+        // A second client may have moved since this client last ran. Never
+        // send a focus RPC from restoration, even if our saved tab still exists.
+        let find = |id: &str| session.windows.iter().find(|w| w.id == id);
+        let window = session
+            .active_window_id
+            .as_deref()
+            .and_then(find)
+            .or_else(|| find(&self.window))
+            .unwrap_or(&session.windows[0]);
+        let saved = self.pane.as_ref().filter(|_| window.id == self.window);
+        let pane = [
+            window.zoomed_block_id.as_ref(),
+            window.focused_block_id.as_ref(),
+            saved,
+        ]
+        .into_iter()
+        .flatten()
+        .find(|id| {
             window
                 .blocks
                 .iter()
-                .any(|b| b.id == *id && b.layer_state != "minimized" && b.exited.is_none())
-        });
-        Restore::Ready(
+                .any(|b| &b.id == *id && b.layer_state != "minimized" && b.exited.is_none())
+        })
+        .cloned();
+        Restore::Ready {
+            window: window.id.clone(),
             pane,
-            session
-                .active_window_id
-                .as_ref()
-                .is_some_and(|id| id != &self.window),
-        )
+        }
     }
 }
 
@@ -70,6 +110,17 @@ impl Position {
 mod tests {
     use super::*;
     use flex_engine::{BlockState, ServerState, SessionState, WindowState};
+    #[test]
+    fn timeout_keeps_retrying_but_never_rearms_after_user_navigation() {
+        let mut startup = Startup::Waiting;
+        assert!(startup.timeout());
+        assert!(startup.pending());
+        assert!(!startup.timeout());
+        startup = Startup::Done;
+        assert!(!startup.timeout());
+        assert!(!startup.pending());
+    }
+
     #[test]
     fn delayed_view_then_restore_second_tab_and_split() {
         let p = Position::read(json!({"server":"b","session":"s","window":"two","pane":"right"}))
@@ -92,6 +143,8 @@ mod tests {
             ..Default::default()
         });
         assert!(matches!(p.resolve(&state), Restore::Wait));
+        state.servers[1].sessions[0].view_loaded = true;
+        assert!(matches!(p.resolve(&state), Restore::Fallback));
         state.servers[1].sessions[0].windows = vec![
             WindowState {
                 id: "one".into(),
@@ -112,11 +165,17 @@ mod tests {
                 ..Default::default()
             },
         ];
-        assert!(matches!(p.resolve(&state), Restore::Ready(Some(id),true) if id=="right"));
+        assert!(matches!(p.resolve(&state), Restore::Ready {window, pane: None} if window=="one"));
+        state.servers[1].sessions[0].active_window_id = Some("two".into());
+        assert!(matches!(p.resolve(&state), Restore::Ready {pane:Some(id),..} if id=="right"));
+        state.servers[1].sessions[0].windows[1].focused_block_id = Some("left".into());
+        assert!(matches!(p.resolve(&state), Restore::Ready {pane:Some(id),..} if id=="left"));
+        state.servers[1].sessions[0].windows[1].zoomed_block_id = Some("right".into());
+        assert!(matches!(p.resolve(&state), Restore::Ready {pane:Some(id),..} if id=="right"));
         state.servers[1].sessions[0].windows[1].blocks[1].layer_state = "minimized".into();
-        assert!(matches!(p.resolve(&state), Restore::Ready(None, true)));
+        assert!(matches!(p.resolve(&state), Restore::Ready {pane:Some(id),..} if id=="left"));
         state.servers[1].sessions[0].windows.pop();
-        assert!(matches!(p.resolve(&state), Restore::Fallback));
+        assert!(matches!(p.resolve(&state), Restore::Ready {window,..} if window=="one"));
         state.servers[1].sessions.clear();
         assert!(matches!(p.resolve(&state), Restore::Fallback));
     }

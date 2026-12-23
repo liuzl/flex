@@ -735,6 +735,16 @@ impl TerminalView {
         }
     }
 
+    pub fn claim_unowned(&self) {
+        if !self.control_released {
+            if let Some(session) = &self.session {
+                if !session.has_control() {
+                    session.request_control();
+                }
+            }
+        }
+    }
+
     pub fn set_keybindings(&mut self, bindings: Arc<std::sync::Mutex<KeyBindings>>) {
         self.keybindings = Some(bindings);
     }

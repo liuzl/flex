@@ -326,7 +326,7 @@ impl Shrew {
             let mut st = self.inner.store.lock();
             let mut all = st.profiles().to_vec();
             all.push(p.clone());
-            st.set_profiles(all);
+            st.set_profiles(all).map_err(|e| CoreError::Server(format!("Save server: {e}")))?;
         }
         let id = p.id.clone();
         self.start(p);
@@ -364,7 +364,7 @@ impl Shrew {
         }
         let mut st = self.inner.store.lock();
         let all = st.profiles().iter().filter(|p| p.id != server_id).cloned().collect();
-        st.set_profiles(all);
+        if let Err(e) = st.set_profiles(all) { self.save_error(e); }
         drop(st);
         self.inner.changed();
     }
@@ -372,11 +372,6 @@ impl Shrew {
     pub fn update_server(&self, server_id: &str, name: &str, address: &str) -> Result<(), CoreError> {
         Endpoint::parse(address).map_err(|e| CoreError::InvalidAddress(e.to_string()))?;
         let e = self.entry(server_id)?;
-        {
-            let mut p = e.profile.lock();
-            p.name = name.trim().to_owned();
-            p.address = address.trim().to_owned();
-        }
         let mut st = self.inner.store.lock();
         let all = st
             .profiles()
@@ -389,8 +384,13 @@ impl Shrew {
                 }
             })
             .collect();
-        st.set_profiles(all);
+        st.set_profiles(all).map_err(|e| CoreError::Server(format!("Save server: {e}")))?;
         drop(st);
+        {
+            let mut p = e.profile.lock();
+            p.name = name.trim().to_owned();
+            p.address = address.trim().to_owned();
+        }
         if let Some(c) = e.conn.lock().take() {
             c.close();
         }
@@ -413,7 +413,7 @@ impl Shrew {
             let mut st = self.inner.store.lock();
             let mut all = st.profiles().to_vec();
             all.sort_by_key(|p| order.iter().position(|id| *id == p.id).unwrap_or(usize::MAX));
-            st.set_profiles(all);
+            if let Err(e) = st.set_profiles(all) { self.save_error(e); }
         }
         // After the list lock is released: `state` takes its cache lock first.
         self.forget_state();
@@ -423,6 +423,7 @@ impl Shrew {
     /// Retry now instead of waiting out the backoff.
     pub fn reconnect(&self, server_id: &str) {
         if let Ok(e) = self.entry(server_id) {
+            e.retry_attach.notify_waiters();
             e.wake.notify_one();
         }
     }
@@ -463,7 +464,19 @@ impl Shrew {
     }
 
     pub fn set_setting(&self, key: &str, value: serde_json::Value) {
-        self.inner.store.lock().set_setting(key, value);
+        if let Err(e) = self.try_set_setting(key, value) { self.save_error(e); }
+    }
+
+    pub fn try_set_setting(&self, key: &str, value: serde_json::Value) -> std::io::Result<()> {
+        self.inner.store.lock().set_setting(key, value)
+    }
+
+    fn save_error(&self, error: std::io::Error) {
+        self.inner.invalidate(CacheInvalidation {
+            server_id: String::new(),
+            kind: "save_failed".into(),
+            payload: json!(error.to_string()),
+        });
     }
 
     // ---- sessions & layout -----------------------------------------------------

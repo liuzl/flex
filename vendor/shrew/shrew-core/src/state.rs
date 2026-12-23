@@ -85,6 +85,8 @@ pub struct ServerState {
 pub struct SessionState {
     pub id: String,
     pub label: String,
+    /// A server can return a valid session view with no windows.
+    pub view_loaded: bool,
     pub active_window_id: Option<String>,
     pub windows: Vec<WindowState>,
     /// Other clients attached (e.g. "Rex.app on studio").

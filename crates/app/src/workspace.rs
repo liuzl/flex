@@ -310,7 +310,8 @@ enum Page {
 
 pub struct Workspace {
     last_position: Option<crate::resume::Position>,
-    restoring: bool,
+    startup: crate::resume::Startup,
+    save_retry: bool,
     engine: Arc<Engine>,
     state: Arc<AppState>,
     settings: Settings,
@@ -440,8 +441,9 @@ impl Workspace {
         });
         let saved = engine.shrew().setting(crate::resume::KEY).and_then(crate::resume::Position::read);
         let mut this = Self {
-            restoring: saved.is_some(),
+            startup: if saved.is_some() { crate::resume::Startup::Waiting } else { crate::resume::Startup::Done },
             last_position: saved.clone(),
+            save_retry: false,
             engine,
             file_browser,
             _file_observer: file_observer,
@@ -454,7 +456,7 @@ impl Workspace {
             font,
             picture,
             server_id: saved.as_ref().map(|p| p.server.clone()),
-            session_id: saved.map(|p| p.session),
+            session_id: None,
             window_id: None,
             active_block: None,
             pending_focus: None,
@@ -502,6 +504,16 @@ impl Workspace {
             _wake: None,
         };
         this.reload(cx);
+        if this.startup.pending() {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(std::time::Duration::from_secs(10)).await;
+                this.update(cx, |me, cx| {
+                    if me.startup.timeout() {
+                        me.reload(cx);
+                    }
+                }).ok();
+            }).detach();
+        }
         if let (Some(path), None) = (&this.settings.background, &this.picture) {
             let problem = format!("Could not load {path}");
             this.rpc_error("Background picture", problem, cx);
@@ -647,7 +659,7 @@ impl Workspace {
                     Err(e) => me.rpc_error("Focus destination", e, cx),
                 }
                 me.navigation = None;
-                me.remember_position();
+                me.remember_position(cx);
                 cx.notify();
             })
             .ok();
@@ -733,30 +745,34 @@ impl Workspace {
         .detach();
     }
 
-    fn restore_position(&mut self, cx: &mut Context<Self>) {
+    fn restore_position(&mut self) {
         use crate::resume::Restore;
-        if !self.restoring { return; }
+        if !self.startup.pending() { return; }
         let Some(p) = self.last_position.clone() else { return };
         // Navigation during a slow connection always wins.
-        self.restoring = false;
-        if self.server_id.as_ref() != Some(&p.server) || self.session_id.as_ref() != Some(&p.session)
+        let phase = self.startup;
+        self.startup = crate::resume::Startup::Done;
+        if self.server_id.as_ref() != Some(&p.server) || self.session_id.is_some()
             || self.navigation.is_some() {
             return;
         }
         match p.resolve(&self.state) {
-            Restore::Wait => self.restoring = true,
-            Restore::Fallback => {}
-            Restore::Ready(pane, true) => self.navigate(p.server, p.session, p.window, pane, cx),
-            Restore::Ready(pane, false) => {
-                self.window_id = Some(p.window);
+            Restore::Wait => self.startup = phase,
+            Restore::Fallback => {
+                self.session_id = Some(p.session);
+            }
+            Restore::Ready { window, pane } => {
+                self.session_id = Some(p.session);
+                self.window_id = Some(window);
                 self.active_block = pane.clone();
                 self.pending_focus = pane;
             }
         }
     }
 
-    fn remember_position(&mut self) {
-        if self.restoring || self.navigation.is_some() { return; }
+    fn remember_position(&mut self, cx: &mut Context<Self>) {
+        if self.save_retry { return; }
+        if self.startup.pending() || self.navigation.is_some() { return; }
         let (Some(server), Some(session), Some(window)) =
             (&self.server_id, &self.session_id, &self.window_id) else { return };
         if self.last_position.as_ref().is_some_and(|p| &p.server == server && &p.session == session
@@ -765,10 +781,22 @@ impl Workspace {
             server: server.clone(), session: session.clone(), window: window.clone(),
             pane: self.active_block.clone(),
         };
-        if let crate::resume::Restore::Ready(pane, _) = position.resolve(&self.state) {
-            if pane == position.pane {
-                self.engine.shrew().set_setting(crate::resume::KEY, position.value());
-                self.last_position = Some(position);
+        if let crate::resume::Restore::Ready { window, pane } = position.resolve(&self.state) {
+            if window == position.window && pane == position.pane {
+                match self.engine.shrew().try_set_setting(crate::resume::KEY, position.value()) {
+                    Ok(()) => self.last_position = Some(position),
+                    Err(error) => {
+                        self.save_retry = true;
+                        self.rpc_error("Workspace not saved. Retrying", error, cx);
+                        cx.spawn(async move |this, cx| {
+                            cx.background_executor().timer(std::time::Duration::from_secs(10)).await;
+                            this.update(cx, |me, cx| {
+                                me.save_retry = false;
+                                me.remember_position(cx);
+                            }).ok();
+                        }).detach();
+                    }
+                }
             }
         }
     }
@@ -776,7 +804,7 @@ impl Workspace {
     /// Re-read the engine's state and drop selections and terminals that went away.
     fn reload(&mut self, cx: &mut Context<Self>) {
         self.absorb_notices(cx);
-        self.state = self.engine.state();
+        let previous = std::mem::replace(&mut self.state, self.engine.state());
         self.local_floats.prune(&self.state);
         for event in self.engine.take_cache_invalidations() {
             match event.kind.as_str() {
@@ -786,6 +814,7 @@ impl Workspace {
                 "hosts_changed" => {
                     self.hosts.remove(&event.server_id);
                 }
+                "save_failed" => self.rpc_error("Save configuration", event.payload, cx),
                 "client_setup_failed" => self.rpc_error("Client setup", event.payload, cx),
                 _ => {}
             }
@@ -798,10 +827,10 @@ impl Workspace {
         {
             self.server_id = self.state.servers.first().map(|s| s.id.clone());
         }
-        self.restore_position(cx);
+        self.restore_position();
         // A saved session ID is only a hint until its server has attached.
         // Do not issue RPCs against it or mark setup as complete while offline.
-        if self.restoring {
+        if self.startup.pending() {
             cx.notify();
             return;
         }
@@ -886,7 +915,18 @@ impl Workspace {
             .iter()
             .find(|w| Some(&w.id) == self.window_id.as_ref())
             .and_then(|w| w.focused_block_id.as_deref());
-        let active = visible_focus(&blocks, self.active_block.as_deref(), focused);
+        // A fresh view after reconnect can report another client's focus.
+        // Respect it without sending a reciprocal focus RPC.
+        let old_focus = self.server_id.as_deref().and_then(|id| previous.server(id))
+            .and_then(|server| server.sessions.iter().find(|s| Some(&s.id) == self.session_id.as_ref()))
+            .and_then(|session| session.windows.iter().find(|w| Some(&w.id) == self.window_id.as_ref()))
+            .and_then(|window| window.focused_block_id.as_deref());
+        let preferred = if self.navigation.is_none() && old_focus.is_some() && focused.is_some() && focused != old_focus {
+            focused
+        } else {
+            self.active_block.as_deref()
+        };
+        let active = visible_focus(&blocks, preferred, focused);
         if !tool_waiting && !self.arriving(&blocks) && self.active_block != active {
             self.active_block = active.clone();
             self.pending_focus = active;
@@ -926,7 +966,7 @@ impl Workspace {
                 self.settled = None;
             }
         }
-        self.remember_position();
+        self.remember_position(cx);
         cx.notify();
     }
 
@@ -4588,9 +4628,7 @@ impl Workspace {
             // not say whether to wait, fix the address or start the server.
             let trouble = match &server.connectivity {
                 Connectivity::Connecting => Some("Connecting…".to_owned()),
-                Connectivity::Offline { error, retry_in_ms } => Some(format!(
-                    "Retry in {}s · {error}", retry_in_ms.div_ceil(1000)
-                )),
+                Connectivity::Offline { error, retry_in_ms } => Some(retry_detail(error, *retry_in_ms)),
                 Connectivity::Online | Connectivity::Idle => None,
             };
             let id = server.id.clone();
@@ -4627,7 +4665,8 @@ impl Workspace {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, window, cx| {
-                            if this.server_id.as_ref() != Some(&id) {
+                            if this.startup.pending() || this.server_id.as_ref() != Some(&id) {
+                                this.startup = crate::resume::Startup::Done;
                                 this.server_id = Some(id.clone());
                                 this.session_id = None;
                                 this.window_id = None;
@@ -5117,6 +5156,10 @@ impl Workspace {
             return div().flex_1().into_any_element();
         };
 
+        if self.window_id.is_none() {
+            return self.empty_area(cx);
+        }
+
         // A zoomed block fills its window. For a tiled pane the server already
         // reports it that way; a floating one keeps its layer bounds, so the
         // shell has to enlarge it itself.
@@ -5213,13 +5256,13 @@ impl Workspace {
             }
         }
 
-        // The pane with the keyboard owns its terminal's size, so zooming it or
-        // opening it from a shortcut reflows the remote side to the new box.
-        for (_, view) in &views {
+        // Rendering or restoring a pane must never take another device's size.
+        // Explicit mouse clicks and the ownership menu can still take control.
+        for (block, view) in &views {
             let Some(view) = view else { continue };
             let view = view.read(cx);
-            if view.handle().is_focused(window) {
-                view.take_control();
+            if view.handle().is_focused(window) && block.owner.is_none() {
+                view.claim_unowned();
             }
         }
 
@@ -5684,7 +5727,38 @@ impl Workspace {
             .server_id
             .as_ref()
             .and_then(|id| self.state.server(id));
-        let empty = empty_state(server.map(|s| (&s.connectivity, s.name.as_str())));
+        let empty = if self.startup.pending() {
+            let timed_out = self.startup == crate::resume::Startup::Background;
+            let name = server.map_or("server", |s| s.name.as_str());
+            EmptyState {
+                title: if timed_out { format!("Session unavailable on {name}") }
+                    else { format!("Restoring session on {name}…") },
+                detail: if timed_out {
+                    match server.map(|s| &s.connectivity) {
+                        Some(Connectivity::Offline { error, retry_in_ms }) => retry_detail(error, *retry_in_ms),
+                        _ => "Select another session or retry now.".into(),
+                    }
+                } else { "Waiting for the server and its layout.".into() },
+                action: timed_out.then_some(EmptyAction::Retry),
+            }
+        } else if let Some(session) = server.filter(|s| s.connectivity == Connectivity::Online)
+            .and_then(|s| s.sessions.iter().find(|session| Some(&session.id) == self.session_id.as_ref())) {
+            if session.view_loaded {
+                EmptyState {
+                    title: "This session has no tabs".into(),
+                    detail: String::new(),
+                    action: Some(EmptyAction::NewTab),
+                }
+            } else {
+                EmptyState {
+                    title: "Waiting for session layout…".into(),
+                    detail: "Retry now or select another session.".into(),
+                    action: Some(EmptyAction::Retry),
+                }
+            }
+        } else {
+            empty_state(server.map(|s| (&s.connectivity, s.name.as_str())))
+        };
         let chrome = self.chrome();
         let target = server.map(|s| (s.id.clone(), s.address.clone()));
         let button = empty.action.map(|action| {
@@ -5709,6 +5783,7 @@ impl Workspace {
                             // A WSL entry may need its server started first.
                             this.revive_wsl(id, window);
                         }
+                        (EmptyAction::NewTab, _) => this.new_tab(cx),
                         (EmptyAction::NewSession, Some((_, address))) => this.open_prompt(
                             Ask::NewSession(address.clone()),
                             "New session — name it",
@@ -6761,7 +6836,7 @@ impl Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.remember_position();
+        self.remember_position(cx);
         self.process_client_requests(window, cx);
         for (name, args) in std::mem::take(&mut self.configured_actions) {
             self.run_configured_action(&name, args, window, cx);
@@ -6819,7 +6894,7 @@ impl Render for Workspace {
         let body = if self.show_settings {
             self.settings_page(cx)
         } else {
-            let sidebar = if self.settings.sidebar {
+            let sidebar = if self.settings.sidebar || self.startup == crate::resume::Startup::Background {
                 Some(self.sidebar(cx))
             } else {
                 None
@@ -7237,7 +7312,7 @@ mod float_tests {
         };
         let offline = empty_state(Some((&offline, "box")));
         assert_eq!(offline.title, "Can't reach box");
-        assert_eq!(offline.detail, "Server isn't running there · retrying within 4s");
+        assert_eq!(offline.detail, "Retrying automatically · Server isn't running there");
         assert_eq!(offline.action, Some(EmptyAction::Retry));
         let lost = Connectivity::Offline { error: "connection lost".into(), retry_in_ms: 0 };
         assert_eq!(empty_state(Some((&lost, "box"))).detail, "connection lost");
@@ -7895,6 +7970,7 @@ struct EmptyState {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum EmptyAction {
+    NewTab,
     AddServer,
     Retry,
     NewSession,
@@ -7903,11 +7979,16 @@ enum EmptyAction {
 impl EmptyAction {
     fn label(self) -> &'static str {
         match self {
+            EmptyAction::NewTab => "New tab",
             EmptyAction::AddServer => "Add a server…",
             EmptyAction::Retry => "Retry now",
             EmptyAction::NewSession => "New session…",
         }
     }
+}
+
+fn retry_detail(error: &str, retry_ms: u64) -> String {
+    if retry_ms == 0 { error.to_owned() } else { format!("Retrying automatically · {error}") }
 }
 
 /// Why there are no panes, from the selected server's connection and name.
@@ -7930,10 +8011,7 @@ fn empty_state(server: Option<(&Connectivity, &str)>) -> EmptyState {
             retry_in_ms,
         } => EmptyState {
             title: format!("Can't reach {name}"),
-            detail: match retry_in_ms.div_ceil(1000) {
-                0 => error.clone(),
-                secs => format!("{error} · retrying within {secs}s"),
-            },
+            detail: retry_detail(error, *retry_in_ms),
             action: Some(EmptyAction::Retry),
         },
         Connectivity::Online => EmptyState {

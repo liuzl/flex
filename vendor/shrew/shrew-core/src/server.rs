@@ -110,6 +110,7 @@ pub(crate) struct ServerEntry {
     pub conn: Mutex<Option<Connection>>,
     /// Fires whenever a new connection is ready (terminals wait on it).
     pub conn_tx: watch::Sender<u64>,
+    pub retry_attach: Notify,
     pub model: Tracked<ServerModel>,
     setup: Mutex<BTreeMap<String, Value>>,
     pub wake: Notify,
@@ -133,6 +134,7 @@ impl ServerEntry {
             profile: Tracked::new(profile),
             conn: Mutex::new(None),
             conn_tx: watch::channel(0).0,
+            retry_attach: Notify::new(),
             model: Tracked::new(ServerModel::default()),
             setup: Mutex::new(BTreeMap::new()),
             wake: Notify::new(),
@@ -177,11 +179,12 @@ impl ServerEntry {
 
     /// Wait (up to `timeout`) for a live connection.
     pub async fn wait_connection(&self, timeout: Duration) -> Option<Connection> {
+        // Subscribe before the first check so a concurrent publish cannot be missed.
+        let mut rx = self.conn_tx.subscribe();
         if let Some(c) = self.connection() {
             return Some(c);
         }
         self.wake.notify_one();
-        let mut rx = self.conn_tx.subscribe();
         let deadline = tokio::time::sleep(timeout);
         tokio::pin!(deadline);
         loop {
@@ -275,6 +278,7 @@ impl ServerEntry {
                 SessionState {
                     id: s.summary.session_id.clone(),
                     label: s.summary.label.clone(),
+                    view_loaded: s.view.is_some(),
                     active_window_id: s.view.as_ref().and_then(|v| v.active_window_id.clone()),
                     windows,
                     clients,
@@ -480,8 +484,11 @@ impl ServerEntry {
         }
         sink.invalidate(CacheInvalidation { server_id: self.id(), kind: "keymap_changed".into(), payload: json!({}) });
         sink.invalidate(CacheInvalidation { server_id: self.id(), kind: "hosts_changed".into(), payload: json!({}) });
-        *self.conn.lock() = Some(conn.clone());
-        self.conn_tx.send_modify(|v| *v += 1);
+        {
+            let mut slot = self.conn.lock();
+            *slot = Some(conn.clone());
+            self.conn_tx.send_modify(|v| *v += 1);
+        }
         for s in boot.sessions() {
             self.clone().attach(conn.clone(), s.session_id.clone(), sink.clone());
         }
@@ -518,44 +525,73 @@ impl ServerEntry {
     }
 
     fn attach(self: Arc<Self>, conn: Connection, session_id: String, sink: Arc<dyn Sink>) {
+        let mut generation = self.conn_tx.subscribe();
+        let mut stop = self.stop.subscribe();
         tokio::spawn(async move {
-            match conn.attach(&session_id).await {
-                Ok((_, view)) => {
-                    let blocks: Vec<String> = view
-                        .all_blocks()
-                        .filter(|(_, b)| b.creator_name.is_empty() || b.creator_name == shrew_proto::TERMINAL_CREATOR)
-                        .filter_map(|(_, b)| b.block_id.clone())
-                        .collect();
-                    {
-                        let mut m = self.model.lock();
-                        let s = m.sessions.entry(session_id.clone()).or_default();
-                        s.summary.session_id = session_id.clone();
-                        if s.summary.label.is_empty() {
-                            s.summary.label = view.label.clone();
+            let mut backoff = Backoff::default();
+            let view = loop {
+                if conn.is_closed() || *stop.borrow() || generation.has_changed().unwrap_or(true)
+                    || !self.model.lock().sessions.contains_key(&session_id) {
+                    return;
+                }
+                let retry = self.retry_attach.notified();
+                let result = tokio::select! {
+                    _ = stop.changed() => return,
+                    _ = generation.changed() => return,
+                    result = conn.attach(&session_id) => result,
+                };
+                match result {
+                    Ok((_, view)) => break view,
+                    Err(e) => {
+                        tracing::warn!("attach {session_id}: {e}");
+                        if conn.is_closed() || matches!(e.api_code(), Some("not_found" | "session_not_found")) {
+                            return;
                         }
-                        s.view = Some(view);
-                    }
-                    sink.changed();
-                    self.fetch_meta(&conn, &session_id, blocks, &sink).await;
-                    if let Ok(v) = conn.call("session.list_clients", json!({"session_id": session_id})).await {
-                        let mut m = self.model.lock();
-                        if let Some(s) = m.sessions.get_mut(&session_id) {
-                            s.clients = v
-                                .get("clients")
-                                .and_then(Value::as_array)
-                                .into_iter()
-                                .flatten()
-                                .filter_map(|c| {
-                                    let id = c.get("client_id")?.as_str()?.to_owned();
-                                    Some((id, describe_client(c)))
-                                })
-                                .collect();
+                        tokio::select! {
+                            _ = stop.changed() => return,
+                            _ = generation.changed() => return,
+                            _ = retry => backoff.reset(),
+                            _ = tokio::time::sleep(backoff.failed()) => {}
                         }
-                        drop(m);
-                        sink.changed();
                     }
                 }
-                Err(e) => tracing::warn!("attach {session_id}: {e}"),
+            };
+            if conn.is_closed() || generation.has_changed().unwrap_or(true) { return; }
+            let blocks: Vec<String> = view
+                .all_blocks()
+                .filter(|(_, b)| b.creator_name.is_empty() || b.creator_name == shrew_proto::TERMINAL_CREATOR)
+                .filter_map(|(_, b)| b.block_id.clone())
+                .collect();
+            {
+                let mut m = self.model.lock();
+                let Some(s) = m.sessions.get_mut(&session_id) else { return };
+                if s.view.as_ref().is_some_and(|old| old.revision > view.revision) {
+                    return;
+                }
+                s.summary.session_id = session_id.clone();
+                if s.summary.label.is_empty() {
+                    s.summary.label = view.label.clone();
+                }
+                s.view = Some(view);
+            }
+            sink.changed();
+            self.fetch_meta(&conn, &session_id, blocks, &sink).await;
+            if let Ok(v) = conn.call("session.list_clients", json!({"session_id": session_id})).await {
+                let mut m = self.model.lock();
+                if let Some(s) = m.sessions.get_mut(&session_id) {
+                    s.clients = v
+                        .get("clients")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|c| {
+                            let id = c.get("client_id")?.as_str()?.to_owned();
+                            Some((id, describe_client(c)))
+                        })
+                        .collect();
+                }
+                drop(m);
+                sink.changed();
             }
         });
     }

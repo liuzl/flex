@@ -12,9 +12,13 @@ This fork connects the native Flex workspace to existing Rex servers over OpenSS
 
 ## Restart and reconnect
 
-Flex saves the selected server, session, tab and pane IDs under `settings.flex.last_workspace` in shrew.json. On startup it waits for the selected host and its session view. Selecting another destination cancels the pending restore. Returning to a saved tab can also change the active tab for other Rex clients. Tabs and split geometry come from live Rex state. Closing a tab or killing a process is permanent. The first run after upgrading starts recording your selection.
+Flex records the selected server, session, tab and pane IDs in `settings.flex.last_workspace` in shrew.json. Startup follows the active Rex tab, zoom and focused pane. Saved IDs are fallbacks. Opening Flex does not switch another device's tab or force ownership of its pane. Clicking a terminal can still take control. Tabs and split geometry come from live Rex state. Closing a tab or killing a process is permanent.
 
-After network loss, leave Flex open. Control reconnects with backoff. Each terminal tries to resume from its byte offset, then requests a fresh snapshot after rejection or three failed resume attempts. A blocked write times out. Check the remote result before resending interrupted commands.
+After 10 seconds without a layout, the sidebar and a manual retry action appear. Flex keeps trying in the background. Selecting another session cancels the pending restore. A loaded session without windows offers a new tab. Automatic reconnect and session attachment back off between attempts. Each terminal tries to resume from its byte offset, then requests a fresh snapshot after rejection or three failed resume attempts.
+
+Flex discards unsent terminal input when either connection changes. Wait for live output before typing. A command already sent before a disconnect might have run. Check the remote result before resending it.
+
+Configuration writes use a sidecar lock and a unique temporary file. Workspace save failures trigger a notification and another attempt after 10 seconds. Two running instances can save different settings independently. The last successful save of the same setting wins. Reopen Flex if another instance has edited the server list.
 
 ## Transport
 
@@ -26,7 +30,7 @@ Use Windows x64 with Visual Studio C++ build tools, Rust MSVC, Git and Zig 0.17.
 
 ```powershell
 cargo build --locked --release -p flex
-cargo test --locked --release -p flex -p flex-engine -p shrew-client
+cargo test --locked --release -p flex -p flex-engine -p shrew-client -p shrew-core
 .\target\release\flex.exe
 ```
 
@@ -36,4 +40,6 @@ The build uses the vendored Shrew crates and the upstream pinned Ghostty binding
 
 For a read-only check set `FLEX_IPC_ENDPOINT=ssh://studio` and optionally `FLEX_IPC_SESSION` to a full session ID with a nonempty terminal. Leave `FLEX_IPC_ECHO` unset. Run `cargo test --release -p flex-engine --test rex_ssh -- --ignored --nocapture`.
 
-For an isolated interactive check run `./tests/rex_ssh.ps1 -RexHost studio`. This creates a disposable Rex session, checks its marker, writes a line, closes and reopens the terminal, verifies its restored output and removes only that test session. On Windows the SSH test stops its own two ssh.exe children and verifies automatic recovery before sending the line. The tests require pwsh. The remote test uses a POSIX shell. Run tests for multiple hosts sequentially because the test environment is process-wide.
+For an isolated interactive check run `./tests/rex_ssh.ps1 -RexHost studio`. This creates a disposable Rex session, checks its marker, writes a line, closes and reopens the terminal, verifies its restored output and removes only that test session. On Windows the SSH test stops its own two ssh.exe children and attempts a marker during disconnection. It verifies the marker was rejected and only the post-reconnect line reached the shell. The tests require pwsh. The remote test uses a POSIX shell. Run tests for multiple hosts sequentially because the test environment is process-wide.
+
+Run `./tests/rex_restore.ps1` in PowerShell 7.4+ with local Rex running. It starts an isolated Flex profile, temporarily omits the Rex CLI from the child process search path, holds the profile lock, and verifies recovery and remote focus after restart. Only the disposable test session is changed.

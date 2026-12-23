@@ -124,6 +124,9 @@ fn apply(t: &mut Terminal, th: &ColorTheme) {
     t.set_ansi_palette(Some(&th.ansi));
 }
 
+type Stamp = (u64, u64);
+type Queued = (Stamp, Input);
+
 enum Input {
     Text(String),
     Key(KeyPress),
@@ -206,7 +209,8 @@ pub struct TerminalSession {
     status: Mutex<TerminalStatus>,
     pending: AtomicBool,
     listener: Arc<dyn TerminalListener>,
-    input: mpsc::UnboundedSender<Input>,
+    input: mpsc::UnboundedSender<Queued>,
+    stream_epoch: AtomicU64,
     stop: watch::Sender<bool>,
     /// The device's own grid size, for "fit to this screen".
     device: Mutex<Option<(u16, u16, u32, u32)>>,
@@ -214,7 +218,6 @@ pub struct TerminalSession {
     resize_gen: Arc<AtomicU64>,
     control: AtomicBool,
     control_pending: AtomicBool,
-    claimed: AtomicBool,
     forced: Mutex<Option<ColorTheme>>,
     /// Methods are called from UI threads, so spawn on the engine's runtime explicitly.
     rt: tokio::runtime::Handle,
@@ -243,12 +246,12 @@ impl TerminalSession {
             pending: AtomicBool::new(false),
             listener,
             input,
+            stream_epoch: AtomicU64::new(0),
             stop: watch::channel(false).0,
             device: Mutex::new(None),
             resize_gen: Arc::new(AtomicU64::new(0)),
             control: AtomicBool::new(false),
             control_pending: AtomicBool::new(false),
-            claimed: AtomicBool::new(false),
             forced: Mutex::new(None),
             rt: tokio::runtime::Handle::current(),
         });
@@ -270,6 +273,7 @@ impl TerminalSession {
         }
         let mut cur = self.status.lock();
         if *cur != s {
+            self.stream_epoch.fetch_add(1, Ordering::AcqRel);
             *cur = s.clone();
             drop(cur);
             self.listener.status_changed(s);
@@ -306,7 +310,6 @@ impl TerminalSession {
         self.resize_gen.fetch_add(1, Ordering::AcqRel);
         self.control_pending.store(false, Ordering::Release);
         self.control.store(false, Ordering::Release);
-        self.claimed.store(false, Ordering::Release);
         // A successful request can leave us waiting in the ownership queue.
         // Disown that claim too, on this connection only (never after reconnect).
         if let Some(conn) = self.server.connection() {
@@ -450,7 +453,23 @@ impl TerminalSession {
         }
     }
 
-    async fn input_task(self: Arc<Self>, rx: mpsc::UnboundedReceiver<Input>) {
+    // Never carry keystrokes across either a control or a data reconnect.
+    fn stamp(&self) -> Stamp {
+        (*self.server.conn_tx.borrow(), self.stream_epoch.load(Ordering::Acquire))
+    }
+
+    fn enqueue(&self, item: Input) {
+        let stamp = self.stamp();
+        if !matches!(item, Input::Control(..)) && self.status() != TerminalStatus::Live {
+            if !matches!(item, Input::Event(_)) {
+                self.listener.input_failed("Terminal offline. Input not sent.".into());
+            }
+            return;
+        }
+        let _ = self.input.send((stamp, item));
+    }
+
+    async fn input_task(self: Arc<Self>, rx: mpsc::UnboundedReceiver<Queued>) {
         let mut stop = self.stop.subscribe();
         if *stop.borrow() {
             return;
@@ -462,7 +481,7 @@ impl TerminalSession {
         }
     }
 
-    async fn run_input(self: Arc<Self>, mut rx: mpsc::UnboundedReceiver<Input>) {
+    async fn run_input(self: Arc<Self>, mut rx: mpsc::UnboundedReceiver<Queued>) {
         let mut in_flight = InFlight::new();
         loop {
             // Wait for input, taking replies as they come.
@@ -489,27 +508,26 @@ impl TerminalSession {
             let mut batch = vec![first];
             while let Ok(more) = rx.try_recv() {
                 match (batch.last_mut(), more) {
-                    (Some(Input::Text(t)), Input::Text(m)) => t.push_str(&m),
+                    (Some((a, Input::Text(t))), (b, Input::Text(m))) if *a == b => t.push_str(&m),
                     (_, m) => batch.push(m),
                 }
             }
-            let Some(conn) = self.server.wait_connection(Duration::from_secs(10)).await else {
-                // Whatever queued up while waiting is just as undeliverable. Drop it
-                // all and say so: replaying stale keystrokes into a shell after a
-                // reconnect is worse than losing them visibly.
-                let mut dropped = batch.len();
-                while rx.try_recv().is_ok() {
-                    dropped += 1;
-                }
-                self.control_pending.store(false, Ordering::Release);
-                self.listener.input_failed(format!(
-                    "Not connected: {dropped} queued input{} not sent",
-                    if dropped == 1 { " was" } else { "s were" }
-                ));
-                continue;
-            };
             let mut failure: Option<String> = None;
-            for item in batch {
+            for (stamp, item) in batch {
+                // Control requests already carry the connection they belong to.
+                let conn = match &item {
+                    Input::Control(_, c) => c.clone(),
+                    _ => {
+                        let Some(conn) = self.server.connection().filter(|_| stamp == self.stamp()
+                            && self.status() == TerminalStatus::Live) else {
+                            if !matches!(item, Input::Event(_)) {
+                                failure = Some("Connection changed. Input not sent.".into());
+                            }
+                            continue;
+                        };
+                        conn
+                    }
+                };
                 match item {
                     // Rex runs keys, actions and block events in arrival order, so
                     // they go out without waiting for each other's replies: a held
@@ -525,6 +543,10 @@ impl TerminalSession {
                                 && let Some(reply) = in_flight.next().await
                             {
                                 failure = failure.or(self.settle(reply));
+                            }
+                            if stamp != self.stamp() {
+                                failure = Some("Connection changed. Input interrupted.".into());
+                                break;
                             }
                             match conn.start(method, payload) {
                                 Ok(reply) => in_flight.push_back(Box::pin(async move { (sent, reply.await.map(|(_, value)| value)) })),
@@ -543,6 +565,10 @@ impl TerminalSession {
                     // keeps its place only if all before it has been answered.
                     Input::Text(text) => {
                         failure = failure.or(self.settle_all(&mut in_flight).await);
+                        if stamp != self.stamp() {
+                            failure = Some("Connection changed. Text not sent.".into());
+                            continue;
+                        }
                         if let Err(e) = conn.write(&self.session_id, &self.block_id, &text).await {
                             failure = failure.or(report(Sent::Key, &e));
                         }
@@ -617,7 +643,6 @@ impl TerminalSession {
         };
         self.control_pending.store(false, Ordering::Release);
         let reply = result?;
-        self.claimed.store(take.is_some(), Ordering::Release);
         if let Some(owner) = reply_owner(&reply, &self.block_id) {
             let mut model = self.server.model.lock();
             self.control.store(model.client_id.as_deref() == owner && owner.is_some(), Ordering::Release);
@@ -631,7 +656,7 @@ impl TerminalSession {
         }
         self.resize_gen.fetch_add(1, Ordering::AcqRel);
         self.listener.frame_ready();
-        if take.is_some() {
+        if take.is_some() && self.has_control() {
             let device = *self.device.lock();
             if let Some((cols, rows, cw, ch)) = device {
                 let px = (cw > 0 && ch > 0).then_some((cw, ch));
@@ -647,13 +672,13 @@ impl TerminalSession {
     pub fn send_text(&self, text: &str) {
         if !text.is_empty() {
             self.snap_to_bottom();
-            let _ = self.input.send(Input::Text(text.to_owned()));
+            self.enqueue(Input::Text(text.to_owned()));
         }
     }
 
     pub fn send_key(&self, key: Key, ctrl: bool, alt: bool, shift: bool, meta: bool) {
         self.snap_to_bottom();
-        let _ = self.input.send(Input::Key(key.press(Mods {
+        self.enqueue(Input::Key(key.press(Mods {
             ctrl,
             alt,
             shift,
@@ -677,7 +702,7 @@ impl TerminalSession {
             meta,
         };
         self.snap_to_bottom();
-        let _ = self.input.send(Input::KeyEvent(
+        self.enqueue(Input::KeyEvent(
             key.press(mods),
             action.to_owned(),
             prefix.to_vec(),
@@ -686,7 +711,7 @@ impl TerminalSession {
 
     /// Queue a server-side configured action with the same ordering as keys.
     pub fn send_action(&self, name: &str, args: serde_json::Value) {
-        let _ = self.input.send(Input::Action(name.to_owned(), args));
+        self.enqueue(Input::Action(name.to_owned(), args));
     }
 
     /// Complete a key sequence without replaying its prefix into the terminal.
@@ -700,7 +725,7 @@ impl TerminalSession {
         prefix: &[String],
     ) {
         self.snap_to_bottom();
-        let _ = self.input.send(Input::KeySequence(
+        self.enqueue(Input::KeySequence(
             key.press(Mods {
                 ctrl,
                 alt,
@@ -714,7 +739,7 @@ impl TerminalSession {
     pub fn paste(&self, text: &str) {
         if !text.is_empty() {
             self.snap_to_bottom();
-            let _ = self.input.send(Input::Paste(text.to_owned()));
+            self.enqueue(Input::Paste(text.to_owned()));
         }
     }
 
@@ -790,7 +815,7 @@ impl TerminalSession {
     /// If this device has control, the remote terminal is resized to match.
     pub fn set_device_grid(&self, cols: u16, rows: u16, cell_w: u32, cell_h: u32) {
         let prev = self.device.lock().replace((cols, rows, cell_w, cell_h));
-        if (self.has_control() || self.claimed.load(Ordering::Acquire))
+        if self.has_control()
             && prev.map(|p| (p.0, p.1)) != Some((cols, rows))
         {
             self.push_resize_settled();
@@ -849,15 +874,14 @@ impl TerminalSession {
             return;
         };
         if !self.control_pending.swap(true, Ordering::AcqRel) {
-            let _ = self.input.send(Input::Control(Some(take), conn));
+            self.enqueue(Input::Control(Some(take), conn));
         }
     }
 
     pub fn release_control(&self) {
-        self.claimed.store(false, Ordering::Release);
         self.resize_gen.fetch_add(1, Ordering::AcqRel);
         if let Some(conn) = self.server.connection() {
-            let _ = self.input.send(Input::Control(None, conn));
+            self.enqueue(Input::Control(None, conn));
         }
     }
 
@@ -868,6 +892,7 @@ impl TerminalSession {
     fn push_resize_settled(&self) {
         let ticket = self.resize_gen.fetch_add(1, Ordering::AcqRel) + 1;
         let latest = self.resize_gen.clone();
+        let generation = *self.server.conn_tx.borrow();
         let device = *self.device.lock();
         let (server, sid, bid) = (
             self.server.clone(),
@@ -883,6 +908,17 @@ impl TerminalSession {
                 return;
             };
             if let Some(c) = server.connection() {
+                if generation != *server.conn_tx.borrow() {
+                    return;
+                }
+                let owned = {
+                    let model = server.model.lock();
+                    model.sessions.get(&sid).and_then(|s| s.view.as_ref())
+                        .and_then(|v| v.windows.iter().flat_map(|w| w.blocks())
+                            .find(|b| b.block_id.as_deref() == Some(bid.as_str())))
+                        .is_some_and(|b| model.client_id.is_some() && b.owner == model.client_id)
+                };
+                if !owned { return; }
                 let px = (cw > 0 && ch > 0).then_some((cw, ch));
                 if let Err(e) = c.resize(&sid, &bid, cols as u32, rows as u32, px).await {
                     tracing::warn!("resize: {e}");
@@ -916,7 +952,7 @@ impl TerminalSession {
         shift: bool,
         meta: bool,
     ) {
-        let _ = self.input.send(Input::Event(mouse_payload(
+        self.enqueue(Input::Event(mouse_payload(
             action, button, buttons, col, row, ctrl, alt, shift, meta,
         )));
     }
@@ -948,18 +984,14 @@ impl TerminalSession {
 
     /// Positive wheel delta is down. Shares the keyboard's ordered queue.
     pub fn wheel(&self, col: u16, row: u16, lines: f32) {
-        let _ = self
-            .input
-            .send(Input::Event(json!({"type": "wheel", "payload": {
+        self.enqueue(Input::Event(json!({"type": "wheel", "payload": {
                 "delta_x": 0, "delta_y": lines, "delta_mode": "line", "x": col, "y": row,
             }})));
     }
 
     /// Notify programs using focus reporting, ordered with their input.
     pub fn focus_event(&self, focused: bool) {
-        let _ = self
-            .input
-            .send(Input::Event(json!({"type": "focus", "payload": {
+        self.enqueue(Input::Event(json!({"type": "focus", "payload": {
                 "action": if focused { "in" } else { "out" },
             }})));
     }
@@ -1139,7 +1171,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn input_that_cannot_be_delivered_is_reported_once_not_dropped_silently() {
+    async fn offline_input_is_rejected_immediately() {
         let server = ServerEntry::new(crate::store::Profile {
             id: "test".into(),
             name: "test".into(),
@@ -1149,11 +1181,14 @@ mod tests {
         let session = TerminalSession::open(server, "s".into(), "b".into(), failures.clone());
         session.send_text("ls");
         tokio::task::yield_now().await;
-        // Queued behind the batch that is waiting for a connection.
+        session.set_status(TerminalStatus::Reconnecting);
         session.send_key(Key::Enter, false, false, false, false);
         session.paste("more");
-        tokio::time::sleep(Duration::from_secs(11)).await;
-        assert_eq!(*failures.0.lock(), vec!["Not connected: 3 queued inputs were not sent".to_owned()]);
+        assert_eq!(failures.0.lock().len(), 3);
+        session.set_status(TerminalStatus::Live);
+        session.send_text("control offline");
+        tokio::task::yield_now().await;
+        assert_eq!(failures.0.lock().len(), 4);
         session.close();
     }
 
@@ -1259,7 +1294,7 @@ mod tests {
             Some(None)
         );
     }
-    fn queued_session() -> (Arc<TerminalSession>, mpsc::UnboundedReceiver<Input>) {
+    fn queued_session() -> (Arc<TerminalSession>, mpsc::UnboundedReceiver<Queued>) {
         let server = ServerEntry::new(crate::store::Profile {
             id: "test".into(),
             name: "test".into(),
@@ -1276,12 +1311,12 @@ mod tests {
                 pending: AtomicBool::new(false),
                 listener: Arc::new(Listener),
                 input,
+                stream_epoch: AtomicU64::new(0),
                 stop: watch::channel(false).0,
                 device: Mutex::new(None),
                 resize_gen: Arc::new(AtomicU64::new(0)),
                 control: AtomicBool::new(false),
                 control_pending: AtomicBool::new(false),
-                claimed: AtomicBool::new(false),
                 forced: Mutex::new(None),
                 rt: tokio::runtime::Handle::current(),
             }),
@@ -1292,13 +1327,14 @@ mod tests {
     #[tokio::test]
     async fn hardware_actions_and_server_action_share_the_input_fifo() {
         let (session, mut queue) = queued_session();
+        session.set_status(TerminalStatus::Live);
         let mods = (false, false, false, false);
         session.send_key_event(Key::Char('x'), mods, "press", &["ctrl+b".into()]);
         session.send_key_event(Key::Char('x'), mods, "repeat", &["ctrl+b".into()]);
         session.send_action("clear", json!({}));
         session.send_key_event(Key::Char('x'), mods, "release", &["ctrl+b".into()]);
         for action in ["press", "repeat"] {
-            match queue.try_recv().unwrap() {
+            match queue.try_recv().unwrap().1 {
                 Input::KeyEvent(key, actual, prefix) => {
                     assert_eq!(actual, action);
                     assert_eq!(prefix, vec!["ctrl+b"]);
@@ -1308,11 +1344,27 @@ mod tests {
                 _ => panic!("hardware action reordered or synthesized"),
             }
         }
-        assert!(matches!(queue.try_recv().unwrap(), Input::Action(name, _) if name == "clear"));
+        assert!(matches!(queue.try_recv().unwrap().1, Input::Action(name, _) if name == "clear"));
         assert!(
-            matches!(queue.try_recv().unwrap(), Input::KeyEvent(_, action, _) if action == "release")
+            matches!(queue.try_recv().unwrap().1, Input::KeyEvent(_, action, _) if action == "release")
         );
         assert!(queue.try_recv().is_err()); // no synthesized release
+    }
+
+    #[tokio::test]
+    async fn queued_input_expires_on_either_reconnect() {
+        let (session, mut queue) = queued_session();
+        session.set_status(TerminalStatus::Live);
+        session.send_text("old");
+        let old = queue.try_recv().unwrap().0;
+        session.set_status(TerminalStatus::Reconnecting);
+        session.paste("offline");
+        session.set_status(TerminalStatus::Live);
+        assert!(queue.try_recv().is_err());
+        assert_ne!(old, session.stamp());
+        let current = session.stamp();
+        session.server.conn_tx.send_modify(|v| *v += 1);
+        assert_ne!(current, session.stamp());
     }
 
     #[tokio::test]

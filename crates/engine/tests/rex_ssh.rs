@@ -2,20 +2,35 @@
 use flex_engine::{Connectivity, Engine, TerminalListener};
 use shrew_core::TerminalStatus;
 use std::{
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, Weak,
+    },
     time::{Duration, Instant},
 };
 
-struct Observer;
+#[derive(Default)]
+struct Observer {
+    probe: Mutex<Weak<flex_engine::TerminalSession>>,
+    rejected: AtomicBool,
+}
 impl TerminalListener for Observer {
     fn frame_ready(&self) {}
     fn status_changed(&self, s: TerminalStatus) {
         eprintln!("terminal: {s:?}");
+        if s == TerminalStatus::Reconnecting {
+            if let Some(terminal) = self.probe.lock().unwrap().upgrade() {
+                terminal.send_text("must-not-replay\r");
+            }
+        }
     }
     fn clipboard(&self, _: String) {}
     fn size_changed(&self, _: u16, _: u16) {}
     fn input_failed(&self, msg: String) {
         eprintln!("input failed: {msg}");
+        if msg.contains("Input not sent") {
+            self.rejected.store(true, Ordering::Release);
+        }
     }
 }
 fn wait(mut ready: impl FnMut() -> bool) {
@@ -71,9 +86,10 @@ fn existing_rex() {
         .flat_map(|w| &w.blocks)
         .find(|b| b.creator_name == "com.superlogical.terminal")
         .expect("no terminal");
+    let observer = Arc::new(Observer::default());
     let open = || {
         engine
-            .open_terminal(&server, &id, &block.id, Arc::new(Observer))
+            .open_terminal(&server, &id, &block.id, observer.clone())
             .unwrap()
     };
     let terminal = open();
@@ -85,6 +101,7 @@ fn existing_rex() {
         if ep.starts_with("ssh://") && cfg!(windows) {
             // Kill only this test process's two transport children. Leave the
             // user's Flex instance and Rex service untouched.
+            *observer.probe.lock().unwrap() = Arc::downgrade(&terminal);
             let original = engine.shrew().persistent_connection(&server).unwrap();
             let script = format!(
                 r#"$ssh = @(Get-CimInstance Win32_Process -Filter "ParentProcessId={} AND Name='ssh.exe'")
@@ -97,7 +114,7 @@ $ssh | ForEach-Object {{ Stop-Process -Id $_.ProcessId -ErrorAction Stop }}"#,
                 .status()
                 .unwrap()
                 .success());
-            wait(|| original.is_closed());
+            wait(|| original.is_closed() && observer.rejected.load(Ordering::Acquire));
             wait(|| {
                 engine
                     .shrew()
@@ -110,7 +127,8 @@ $ssh | ForEach-Object {{ Stop-Process -Id $_.ProcessId -ErrorAction Stop }}"#,
         terminal.take_control();
         terminal.send_text("flex123\r");
         wait(|| terminal.all_text().contains("received-flex123"));
-        println!("echo received");
+        assert!(!terminal.all_text().contains("must-not-replay"));
+        println!("echo received without replay");
         terminal.close();
         drop(terminal);
         let again = open();
