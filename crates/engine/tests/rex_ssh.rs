@@ -82,6 +82,31 @@ fn existing_rex() {
     if let Ok(label) = std::env::var("FLEX_IPC_ECHO") {
         assert!(label.starts_with("flex-echo-") && session.label == label);
         assert!(terminal.all_text().contains(&format!("ready-{label}")));
+        if ep.starts_with("ssh://") && cfg!(windows) {
+            // Kill only this test process's two transport children. Leave the
+            // user's Flex instance and Rex service untouched.
+            let original = engine.shrew().persistent_connection(&server).unwrap();
+            let script = format!(
+                r#"$ssh = @(Get-CimInstance Win32_Process -Filter "ParentProcessId={} AND Name='ssh.exe'")
+if ($ssh.Count -ne 2) {{ throw 'Expected control and data transports' }}
+$ssh | ForEach-Object {{ Stop-Process -Id $_.ProcessId -ErrorAction Stop }}"#,
+                std::process::id()
+            );
+            assert!(std::process::Command::new("pwsh.exe")
+                .args(["-NoProfile", "-Command", &script])
+                .status()
+                .unwrap()
+                .success());
+            wait(|| original.is_closed());
+            wait(|| {
+                engine
+                    .shrew()
+                    .persistent_connection(&server)
+                    .is_ok_and(|c| !c.is_closed())
+                    && terminal.status() == TerminalStatus::Live
+            });
+            println!("recovered control and terminal after SSH loss");
+        }
         terminal.take_control();
         terminal.send_text("flex123\r");
         wait(|| terminal.all_text().contains("received-flex123"));

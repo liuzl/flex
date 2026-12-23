@@ -99,6 +99,7 @@ async fn run(
     let mut splitter = StreamSplitter::new(1);
     let mut framer: Option<SnapshotFramer> = None;
     let mut backoff = Duration::from_millis(250);
+    let mut resume_failures = 0;
 
     loop {
         if *stop.borrow() {
@@ -128,18 +129,19 @@ async fn run(
                     session = Some((w, n));
                     let _ = tx.send(DataEvent::Resumed);
                 }
-                backoff = Duration::from_millis(250);
+                resume_failures = 0;
                 (ws, w)
-            }
-            Err(ClientError::Handshake(HandshakeError::Rejected(r))) => {
-                tracing::info!("data handshake rejected: {r}");
-                session = None;
-                continue; // asks for a ticket
             }
             Err(e) => {
                 tracing::debug!("data connect failed: {e}");
-                if session.is_none() && ticket.is_none() {
-                    continue;
+                let _ = tx.send(DataEvent::Reconnecting);
+                // A stale resume can fail with EOF instead of an explicit rejection.
+                // Fall back to a fresh snapshot through the supervised control channel.
+                if session.is_some() {
+                    resume_failures += 1;
+                    if resume_failures >= 3 || matches!(e, ClientError::Handshake(HandshakeError::Rejected(_))) {
+                        session = None;
+                    }
                 }
                 tokio::select! {
                     _ = tokio::time::sleep(backoff) => {}
@@ -152,6 +154,7 @@ async fn run(
         };
         let _ = welcome;
 
+        let connected_at = tokio::time::Instant::now();
         let outcome = pump(
             &mut ws,
             &mut splitter,
@@ -177,6 +180,17 @@ async fn run(
             }
             Outcome::Fresh => session = None,
         }
+        drop(ws);
+        if connected_at.elapsed() >= Duration::from_secs(5) {
+            backoff = Duration::from_millis(250);
+        } else {
+            // A successful handshake followed by immediate EOF must also back off.
+            tokio::select! {
+                _ = tokio::time::sleep(backoff) => {}
+                _ = stop.changed() => return,
+            }
+            backoff = (backoff * 2).min(Duration::from_secs(5));
+        }
     }
 }
 
@@ -196,6 +210,7 @@ async fn pump(
     ticket: &mut Option<String>,
 ) -> Outcome {
     let mut ticker = tokio::time::interval(Duration::from_secs(15));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut last = tokio::time::Instant::now();
     loop {
         tokio::select! {
@@ -250,7 +265,9 @@ async fn pump(
             _ = stop.changed() => return Outcome::Stopped,
             _ = ticker.tick() => {
                 if last.elapsed() > DEAD_AFTER { return Outcome::Dropped; }
-                if ws.send(Message::Ping(Default::default())).await.is_err() { return Outcome::Dropped; }
+                if !matches!(tokio::time::timeout(HANDSHAKE_TIMEOUT, ws.send(Message::Ping(Default::default()))).await, Ok(Ok(()))) {
+                    return Outcome::Dropped;
+                }
             }
         }
     }

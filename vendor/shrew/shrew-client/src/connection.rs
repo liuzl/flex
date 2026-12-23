@@ -155,12 +155,20 @@ impl Connection {
                         }
                     }
                     out = out_rx.recv() => match out {
-                        Some(m) => if let Err(e) = sink.send(m).await { break e.to_string(); },
+                        Some(m) => match tokio::time::timeout(reader_inner.timeout, sink.send(m)).await {
+                            Ok(Ok(())) => {}
+                            Ok(Err(e)) => break e.to_string(),
+                            Err(_) => break "control write timed out".into(),
+                        },
                         None => { let _ = sink.send(Message::Close(None)).await; break "closed by client".into(); }
                     },
                     _ = ticker.tick() => {
                         if last_heard.elapsed() > DEAD_AFTER { break "server stopped answering".into(); }
-                        if let Err(e) = sink.send(Message::Ping(Default::default())).await { break e.to_string(); }
+                        match tokio::time::timeout(reader_inner.timeout, sink.send(Message::Ping(Default::default()))).await {
+                            Ok(Ok(())) => {}
+                            Ok(Err(e)) => break e.to_string(),
+                            Err(_) => break "control write timed out".into(),
+                        }
                     }
                 }
             };

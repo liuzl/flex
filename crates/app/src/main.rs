@@ -16,6 +16,7 @@ mod keymap;
 mod paint;
 mod settings;
 mod rex_hosts;
+mod resume;
 mod shortcuts;
 mod terminal;
 mod text_field;

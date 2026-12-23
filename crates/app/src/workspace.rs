@@ -309,6 +309,8 @@ enum Page {
 }
 
 pub struct Workspace {
+    last_position: Option<crate::resume::Position>,
+    restoring: bool,
     engine: Arc<Engine>,
     state: Arc<AppState>,
     settings: Settings,
@@ -436,7 +438,10 @@ impl Workspace {
             let crate::file_browser::FileBrowserEvent::Notice(message) = event;
             me.toast(shrew_core::NotificationKind::Program, "Files", message.clone(), std::time::Duration::from_secs(7), cx);
         });
+        let saved = engine.shrew().setting(crate::resume::KEY).and_then(crate::resume::Position::read);
         let mut this = Self {
+            restoring: saved.is_some(),
+            last_position: saved.clone(),
             engine,
             file_browser,
             _file_observer: file_observer,
@@ -448,8 +453,8 @@ impl Workspace {
             settings,
             font,
             picture,
-            server_id: None,
-            session_id: None,
+            server_id: saved.as_ref().map(|p| p.server.clone()),
+            session_id: saved.map(|p| p.session),
             window_id: None,
             active_block: None,
             pending_focus: None,
@@ -642,6 +647,7 @@ impl Workspace {
                     Err(e) => me.rpc_error("Focus destination", e, cx),
                 }
                 me.navigation = None;
+                me.remember_position();
                 cx.notify();
             })
             .ok();
@@ -727,6 +733,46 @@ impl Workspace {
         .detach();
     }
 
+    fn restore_position(&mut self, cx: &mut Context<Self>) {
+        use crate::resume::Restore;
+        if !self.restoring { return; }
+        let Some(p) = self.last_position.clone() else { return };
+        // Navigation during a slow connection always wins.
+        self.restoring = false;
+        if self.server_id.as_ref() != Some(&p.server) || self.session_id.as_ref() != Some(&p.session)
+            || self.navigation.is_some() {
+            return;
+        }
+        match p.resolve(&self.state) {
+            Restore::Wait => self.restoring = true,
+            Restore::Fallback => {}
+            Restore::Ready(pane, true) => self.navigate(p.server, p.session, p.window, pane, cx),
+            Restore::Ready(pane, false) => {
+                self.window_id = Some(p.window);
+                self.active_block = pane.clone();
+                self.pending_focus = pane;
+            }
+        }
+    }
+
+    fn remember_position(&mut self) {
+        if self.restoring || self.navigation.is_some() { return; }
+        let (Some(server), Some(session), Some(window)) =
+            (&self.server_id, &self.session_id, &self.window_id) else { return };
+        if self.last_position.as_ref().is_some_and(|p| &p.server == server && &p.session == session
+            && &p.window == window && p.pane == self.active_block) { return; }
+        let position = crate::resume::Position {
+            server: server.clone(), session: session.clone(), window: window.clone(),
+            pane: self.active_block.clone(),
+        };
+        if let crate::resume::Restore::Ready(pane, _) = position.resolve(&self.state) {
+            if pane == position.pane {
+                self.engine.shrew().set_setting(crate::resume::KEY, position.value());
+                self.last_position = Some(position);
+            }
+        }
+    }
+
     /// Re-read the engine's state and drop selections and terminals that went away.
     fn reload(&mut self, cx: &mut Context<Self>) {
         self.absorb_notices(cx);
@@ -751,6 +797,13 @@ impl Workspace {
             .is_none()
         {
             self.server_id = self.state.servers.first().map(|s| s.id.clone());
+        }
+        self.restore_position(cx);
+        // A saved session ID is only a hint until its server has attached.
+        // Do not issue RPCs against it or mark setup as complete while offline.
+        if self.restoring {
+            cx.notify();
+            return;
         }
         let sessions = self.sessions();
         if !sessions
@@ -873,6 +926,7 @@ impl Workspace {
                 self.settled = None;
             }
         }
+        self.remember_position();
         cx.notify();
     }
 
@@ -4534,7 +4588,9 @@ impl Workspace {
             // not say whether to wait, fix the address or start the server.
             let trouble = match &server.connectivity {
                 Connectivity::Connecting => Some("Connecting…".to_owned()),
-                Connectivity::Offline { error, .. } => Some(error.clone()),
+                Connectivity::Offline { error, retry_in_ms } => Some(format!(
+                    "Retry in {}s · {error}", retry_in_ms.div_ceil(1000)
+                )),
                 Connectivity::Online | Connectivity::Idle => None,
             };
             let id = server.id.clone();
@@ -6705,6 +6761,7 @@ impl Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.remember_position();
         self.process_client_requests(window, cx);
         for (name, args) in std::mem::take(&mut self.configured_actions) {
             self.run_configured_action(&name, args, window, cx);
