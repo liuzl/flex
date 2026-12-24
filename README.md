@@ -525,6 +525,13 @@ Closing flex with pending work asks whether to wait or stop and exit. Cancellati
 cannot undo completed uploads or paths already pasted into a terminal; there is
 no cross-restart resume or detached background transfer process.
 
+Ctrl-V in a terminal keeps direct text pastes local. A file copied in Windows
+Explorer or a screenshot copied to the Windows clipboard is uploaded through
+the focused Rex pane's native upload protocol, then Rex inserts the remote path
+into that pane. This makes image pastes work for remote Codex and Claude
+sessions without relying on SSH clipboard forwarding. Screenshot upload files
+are removed from the local temporary directory after a successful transfer.
+
 Upload requires API 11 and download API 13. Support is checked on the negotiated
 connection and the block's advertised methods; unavailable operations are shown
 disabled. Only regular remote files can be downloaded. Arbitrary block renderers,

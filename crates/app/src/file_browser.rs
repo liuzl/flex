@@ -45,7 +45,10 @@ type TransferJob = model::Job<FileTarget, TransferKind, TransferProgress>;
 
 #[derive(Clone)]
 enum TransferKind {
-    Upload(Vec<PathBuf>),
+    Upload {
+        paths: Vec<PathBuf>,
+        cleanup: Vec<PathBuf>,
+    },
     Download {
         remote: String,
         local: PathBuf,
@@ -273,6 +276,11 @@ impl FileBrowser {
                             let was_cancelled = job.cancel.load(Ordering::Relaxed);
                             match result {
                                 Ok(()) => {
+                                    if let TransferKind::Upload { cleanup, .. } = &job.kind {
+                                        for path in cleanup {
+                                            let _ = std::fs::remove_file(path);
+                                        }
+                                    }
                                     job.state = model::JobState::Success;
                                     format!("已完成 {}", job.label)
                                 }
@@ -459,6 +467,33 @@ impl FileBrowser {
         self.stage_upload(target, self.target_label.clone(), paths, cx);
     }
 
+    pub fn queue_paste_upload(
+        &mut self,
+        target: FileTarget,
+        label: String,
+        paths: Vec<PathBuf>,
+        cleanup: Vec<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        if paths.is_empty() {
+            return;
+        }
+        let id = self.next_job;
+        self.next_job += 1;
+        self.jobs.push(TransferJob {
+            id,
+            target,
+            label,
+            kind: TransferKind::Upload { paths, cleanup },
+            state: model::JobState::Queued,
+            error: None,
+            progress: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        self.start_next(cx);
+        cx.notify();
+    }
+
     fn choose_upload(&mut self, cx: &mut Context<Self>) {
         if !self.upload_allowed() {
             return;
@@ -617,7 +652,10 @@ impl FileBrowser {
                     id,
                     target: upload.target,
                     label: upload.label,
-                    kind: TransferKind::Upload(upload.paths),
+                    kind: TransferKind::Upload {
+                        paths: upload.paths,
+                        cleanup: Vec::new(),
+                    },
                     state: model::JobState::Queued,
                     error: None,
                     progress: None,
@@ -650,7 +688,7 @@ impl FileBrowser {
         ) {
             return;
         }
-        if matches!(job.kind, TransferKind::Upload(_)) {
+        if matches!(job.kind, TransferKind::Upload { .. }) {
             if !self.can_stage(cx) {
                 return;
             }
@@ -686,7 +724,7 @@ impl FileBrowser {
                         let _ = progress_tx.try_send(TransferMessage::Progress { index, progress });
                     });
                 match kind {
-                    TransferKind::Upload(paths) => {
+                    TransferKind::Upload { paths, .. } => {
                         engine.upload_files(target, paths, cancel, callback).await
                     }
                     TransferKind::Download {
@@ -1759,7 +1797,7 @@ impl FileBrowser {
         );
         let expanded = self.expanded_job == Some(index);
         let (name, description, kind) = match &job.kind {
-            TransferKind::Upload(paths) => (
+            TransferKind::Upload { paths, .. } => (
                 format!("上传 {} 个文件", paths.len()),
                 paths
                     .iter()

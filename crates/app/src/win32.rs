@@ -21,7 +21,7 @@ mod imp {
     use windows_sys::Win32::System::Memory::{
         GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
     };
-    use windows_sys::Win32::System::Ole::{CF_DIB, CF_HDROP, CF_UNICODETEXT};
+    use windows_sys::Win32::System::Ole::{CF_DIB, CF_DIBV5, CF_HDROP, CF_UNICODETEXT};
     use windows_sys::Win32::UI::Shell::{DragQueryFileW, HDROP};
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
@@ -142,7 +142,7 @@ mod imp {
         }
     }
 
-    /// The text a terminal should type for Ctrl-V.
+    /// Read the content that Ctrl-V should send to the focused terminal.
     ///
     /// Clipboards are not only text: a screenshot tool copies the picture as a
     /// file (`CF_HDROP`) or as a bare bitmap, and the system terminal pastes the
@@ -151,20 +151,22 @@ mod imp {
     pub fn clipboard_paste() -> Option<Pasted> {
         if let Some(text) = clipboard_text().filter(|text| !text.is_empty()) {
             return Some(Pasted {
-                text,
-                windows_paths: false,
+                kind: super::PastedKind::Text(text),
             });
         }
-        let paths = clipboard_files().or_else(clipboard_image)?;
-        Some(Pasted {
-            text: paths,
-            windows_paths: true,
+        if let Some(paths) = clipboard_files() {
+            return Some(Pasted {
+                kind: super::PastedKind::Files(paths),
+            });
+        }
+        clipboard_image().map(|path| Pasted {
+            kind: super::PastedKind::Image(std::path::PathBuf::from(path)),
         })
     }
 
-    /// Files on the clipboard, quoted, so a path with a space still reaches the
-    /// program as one argument.
-    fn clipboard_files() -> Option<String> {
+    /// Files on the clipboard. The remote upload protocol supplies the correct
+    /// path syntax for the target shell, so local quoting is unnecessary here.
+    fn clipboard_files() -> Option<Vec<std::path::PathBuf>> {
         unsafe {
             if OpenClipboard(std::ptr::null_mut()) == 0 {
                 return None;
@@ -187,16 +189,12 @@ mod imp {
                             continue;
                         }
                         let path = String::from_utf16_lossy(&buf[..written]);
-                        paths.push(if path.contains(' ') {
-                            format!("\"{path}\"")
-                        } else {
-                            path
-                        });
+                        paths.push(std::path::PathBuf::from(path));
                     }
                 }
             }
             CloseClipboard();
-            (!paths.is_empty()).then(|| paths.join(" "))
+            (!paths.is_empty()).then_some(paths)
         }
     }
 
@@ -208,8 +206,16 @@ mod imp {
                 return None;
             }
             let mut dib = None;
-            if IsClipboardFormatAvailable(CF_DIB as u32) != 0 {
-                let handle = GetClipboardData(CF_DIB as u32);
+            let format = if IsClipboardFormatAvailable(CF_DIB as u32) != 0 {
+                CF_DIB as u32
+            } else if IsClipboardFormatAvailable(CF_DIBV5 as u32) != 0 {
+                CF_DIBV5 as u32
+            } else {
+                CloseClipboard();
+                return None;
+            };
+            {
+                let handle = GetClipboardData(format);
                 if !handle.is_null() {
                     let global = handle as HGLOBAL;
                     let size = GlobalSize(global);
@@ -332,11 +338,15 @@ mod imp {
     pub fn round_corners() {}
 }
 
-/// What Ctrl-V should type: the text itself, and whether that text is a list of
-/// Windows paths this file made up (a WSL server names those differently).
+/// What Ctrl-V found on the local Windows clipboard.
 pub struct Pasted {
-    pub text: String,
-    pub windows_paths: bool,
+    pub kind: PastedKind,
+}
+
+pub enum PastedKind {
+    Text(String),
+    Files(Vec<std::path::PathBuf>),
+    Image(std::path::PathBuf),
 }
 
 pub use imp::{

@@ -22,6 +22,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use async_channel::Receiver;
+use flex_engine::files::FileTarget;
 use flex_engine::{AppState, BlockState, Connectivity, Engine, SessionState, WindowState};
 use gpui::prelude::*;
 use gpui::{
@@ -382,9 +383,6 @@ pub struct Workspace {
     named_client: HashSet<String>,
     /// `server.whoami` and `server.status`, fetched when Connection is opened.
     server_info: ServerCache<serde_json::Value>,
-    /// Whether this server's filesystem mounts the Windows drives, so a pasted
-    /// `C:\...` has to be written `/mnt/c/...` for its shells.
-    wsl: ServerCache<bool>,
     /// `client.keymap`: the bindings Rex itself would apply, from init.lua.
     keymap: ServerCache<serde_json::Value>,
     keybindings: ServerCache<Arc<std::sync::Mutex<KeyBindings>>>,
@@ -479,7 +477,6 @@ impl Workspace {
             last_geometry: None,
             named_client: HashSet::new(),
             server_info: ServerCache::default(),
-            wsl: ServerCache::default(),
             keymap: ServerCache::default(),
             keybindings: ServerCache::default(),
             configured_actions: Vec::new(),
@@ -3285,55 +3282,62 @@ impl Workspace {
             view.update(cx, |terminal, cx| terminal.paste(&text, cx));
             cx.notify();
         };
-        // Text the user copied is typed as it is. A path this shell made up (a
-        // copied file, a copied bitmap) has to be named the way the server's
-        // filesystem does, which is `/mnt/c/...` on WSL.
-        if !pasted.windows_paths {
-            write(pasted.text, cx);
-            return;
-        }
-        let (Some(address), Some(session)) = (self.address(), self.session_id.clone()) else {
-            write(pasted.text, cx);
-            return;
-        };
-        match self.wsl.get(Some(&address)).copied() {
-            Some(true) => write(model::to_wsl_paths(&pasted.text), cx),
-            Some(false) => write(pasted.text, cx),
-            None => {
-                // Ask once whether the drives are mounted there, by looking for
-                // the C: mount itself; the answer is kept per server.
-                let engine = self.engine.clone();
-                let probe_block = block.clone();
-                cx.spawn(async move |this, cx| {
-                    let probe = engine
-                        .call(
-                            &address,
-                            "com.superlogical.terminal.list_dir",
-                            json!({
-                                "session_id": session,
-                                "block_id": probe_block,
-                                "path": "/mnt/c",
-                                "limit": 1,
-                            }),
-                        )
-                        .await;
-                    let wsl = probe.is_ok_and(|view| view["status"] == "ok");
-                    let text = if wsl {
-                        model::to_wsl_paths(&pasted.text)
-                    } else {
-                        pasted.text
-                    };
-                    view.update(cx, |terminal, cx| terminal.paste(&text, cx))
-                        .ok();
-                    this.update(cx, |me, cx| {
-                        me.wsl.insert(address, wsl);
-                        cx.notify();
-                    })
-                    .ok();
-                })
-                .detach();
+        match pasted.kind {
+            crate::win32::PastedKind::Text(text) => write(text, cx),
+            crate::win32::PastedKind::Files(paths) => {
+                self.upload_pasted_files(block, paths, false, cx);
+            }
+            crate::win32::PastedKind::Image(path) => {
+                self.upload_pasted_files(block, vec![path], true, cx);
             }
         }
+    }
+
+    fn upload_pasted_files(
+        &mut self,
+        block: String,
+        paths: Vec<std::path::PathBuf>,
+        remove_after_upload: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(server_id), Some(address), Some(session_id)) = (
+            self.server_id.clone(),
+            self.address(),
+            self.session_id.clone(),
+        ) else {
+            if remove_after_upload {
+                for path in &paths {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+            self.toast(
+                shrew_core::NotificationKind::AgentError,
+                "Paste image or file",
+                "No connected terminal pane is selected".into(),
+                std::time::Duration::from_secs(6),
+                cx,
+            );
+            return;
+        };
+        let target = FileTarget {
+            server_id,
+            address,
+            session_id,
+            block_id: block,
+        };
+        let cleanup = if remove_after_upload {
+            paths.clone()
+        } else {
+            Vec::new()
+        };
+        let label = if remove_after_upload {
+            "粘贴图片"
+        } else {
+            "粘贴文件"
+        };
+        self.file_browser.update(cx, |file_browser, cx| {
+            file_browser.queue_paste_upload(target, label.into(), paths, cleanup, cx);
+        });
     }
 
     fn new_tab(&mut self, cx: &mut Context<Self>) {
