@@ -5560,11 +5560,14 @@ impl Workspace {
                                     let moved = (f32::from(event.position.x) - f32::from(from.x))
                                         .abs()
                                         + (f32::from(event.position.y) - f32::from(from.y)).abs();
-                                    if moved > 4.0 {
+                                    if moved > 4.0 && event.pressed_button == Some(MouseButton::Left) {
                                         let _ = this.update(cx, |me, cx| {
-                                            me.title_armed = None;
-                                            crate::win32::drag();
-                                            cx.notify();
+                                            // Capture and bubble can see the same movement.
+                                            if me.title_armed.take().is_some() {
+                                                me.title_press = None;
+                                                crate::win32::drag();
+                                                cx.notify();
+                                            }
                                         });
                                     }
                                 }
