@@ -166,11 +166,7 @@ pub const BINDINGS: &[(&str, Action, &str)] = &[
     ("ctrl-shift-t", Action::NewTab, "Open a new tab"),
     ("ctrl-shift-f", Action::Find, "Find in the terminal"),
     ("ctrl-shift-c", Action::Copy, "Copy the selection"),
-    (
-        "ctrl-shift-v",
-        Action::Paste,
-        "Paste the clipboard into the terminal",
-    ),
+    ("ctrl-v", Action::Paste, "Paste the clipboard into the terminal"),
     (
         "ctrl-shift-b",
         Action::ToggleSidebar,
@@ -444,14 +440,14 @@ mod tests {
                 && b["action"] == "flex.clear_pane"));
     }
 
-    /// Bare Ctrl-letters belong to the programs in the terminal: Ctrl-B is
-    /// tmux's prefix and readline's cursor-left. The shell's own keys add
-    /// Shift or Alt.
+    /// Bare Ctrl-letters belong to the programs in the terminal, except for
+    /// Ctrl-V, which is the shell's clipboard paste action.
     #[test]
     fn bare_control_letters_are_left_to_terminal_programs() {
         for key in 'a'..='z' {
             let key = key.to_string();
-            assert_eq!(lookup(&stroke(&key, true, false)), None, "ctrl-{key}");
+            let expected = (key == "v").then_some(Action::Paste);
+            assert_eq!(lookup(&stroke(&key, true, false)), expected, "ctrl-{key}");
         }
         assert_eq!(lookup(&stroke("b", true, true)), Some(Action::ToggleSidebar));
     }

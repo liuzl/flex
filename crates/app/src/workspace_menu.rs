@@ -204,7 +204,7 @@ mod tests {
                 .map(|item| item.label)
                 .collect()
         };
-        assert_eq!(labels(false)[0], "Paste    ctrl-shift-v");
+        assert_eq!(labels(false)[0], "Paste    ctrl-v");
         assert_eq!(labels(true)[0], "Copy    ctrl-shift-c");
         assert_eq!(labels(true).len(), labels(false).len() + 1);
         for item in pane_menu_items(true) {

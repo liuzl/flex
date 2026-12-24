@@ -149,18 +149,18 @@ mod imp {
     /// path of the file it makes in both cases. GPUI's reader knows neither, so
     /// the path is built here.
     pub fn clipboard_paste() -> Option<Pasted> {
-        if let Some(text) = clipboard_text().filter(|text| !text.is_empty()) {
-            return Some(Pasted {
-                kind: super::PastedKind::Text(text),
-            });
-        }
         if let Some(paths) = clipboard_files() {
             return Some(Pasted {
                 kind: super::PastedKind::Files(paths),
             });
         }
-        clipboard_image().map(|path| Pasted {
-            kind: super::PastedKind::Image(std::path::PathBuf::from(path)),
+        if let Some(path) = clipboard_image() {
+            return Some(Pasted {
+                kind: super::PastedKind::Image(std::path::PathBuf::from(path)),
+            });
+        }
+        clipboard_text().filter(|text| !text.is_empty()).map(|text| Pasted {
+            kind: super::PastedKind::Text(text),
         })
     }
 
